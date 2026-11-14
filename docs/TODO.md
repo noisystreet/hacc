@@ -981,6 +981,35 @@
       **用例**：`tests/golden/e2e/gemm_f16.cu`（64³，正确性；性能只打印不断言）。
       形态断言要求 `wmma.mma...` + `.shared .align 32` + `cvt.rn.f16.f32` 同时出现。
 
+- [x] **C33 FP16 GEMM：修 B 的 coalescing（+60%）** —— `make check` **301/301**（测试数不变）。
+
+      **只改了 4 行**（线程映射），1024³ 从 **2021 → 3228 GFLOPS**。
+
+      | 尺寸 | 改前 | 改后 | 提升 |
+      | --- | --- | --- | --- |
+      | 256³ | 1427 | 1655 | +16% |
+      | 512³ | 1910 | 2933 | +54% |
+      | 1024³ | 2021 | **3228** | **+60%** |
+
+      改后正好追平 f32 寄存器分块版（3226）—— 而这是**两种完全不同的算法**
+      （CUDA core 手写 vs Tensor Core），撞到同一个吞吐，说明瓶颈在同一个地方。
+
+      **问题**：B 的 tile 载入写成
+      `j = idx / TILE; kk = idx % TILE` —— 线程递增时 `kk` 先变，
+      全局地址 `b[(k0+kk)*N + ...]` 每步跳 **N 个元素**，32 个 lane 各占一个
+      sector，每 32 字节只用 2~4 字节。
+      **改法**：换成 `kk = idx / TILE; j = idx % TILE`，让 lane 之间地址连续，
+      写 shared 时再转置（`sb[j*TILE + kk]`）。代价是 shared 写跨步，值得。
+
+      **尺寸越大收益越大** —— 256³ 只 +16%（全在缓存里），1024³ 才 +60%。
+      这与 arXiv `2608.10103` 的结论一致：*大矩阵下性能跟着内存系统行为走
+      （global-load coalescing、DRAM active cycles），而不是 Tensor Core 利用率*；
+      它的 Table XII 用同一个「转置读」变体测到 **3.1×** 差距。
+
+      **同时修正 C32 的判断**：当时写「每 block 只有 1 个 warp，occupancy 极低」
+      并据此建议「堆 warp」。那篇论文的实测是「**occupancy 是吞吐的糟糕预测指标**」
+      —— 它的 `int8_wmma` occupancy 最高却一直被反超。真正的问题是**访存模式**。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，

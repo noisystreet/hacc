@@ -11,11 +11,10 @@
 // 所以不能 `fc = fd`（类型不同）。这里把 fd 显式 cast 成 frag_c 传进去做 in-place
 // 累加：`cool_wmma_mma(&fd, &fa, &fb, (cool_wmma_frag_c*)&fd)`。
 //
-// **这个用例只保证正确性，不代表性能**。实测 256³ 约 1427 GFLOPS ——
-// 比 f32 寄存器分块版（3226）还慢。原因是结构性的：每 block 只有 1 个 warp、
-// K 每步两次 __syncthreads、无 double buffering、每步都重新载入全局。
-// Tensor Core 的算力要靠**多 warp 协作 + pipeline + 数据复用**才兑现，
-// 光有 mma 指令不够。详见 docs/TODO.md C32。
+// **性能**（RTX 4060 Laptop）：合并修好之后 1024³ 实测 **3228 GFLOPS**，
+// 与 f32 寄存器分块版（3226）持平。修之前只有 2021 ——
+// 差别全在 B 的访问模式（见下面「线程映射」那段注释）。
+// 再往上要走多 warp 协作的 block tiling，那是下一步。详见 docs/TODO.md C32/C33。
 
 
 //
@@ -67,10 +66,21 @@ __global__ void gemm_f16_kernel(const float* a, const float* b, float* d) {
             sa[idx] = __float2half(a[(tile_row + i) * K + k0 + kk]);
         }
         // B tile（col-major）：sb[j*16 + kk] = B[k0+kk][tile_col+j]
+        //
+        // **线程映射按「全局连续」定**：idx 递增时让 j 递增，32 个 lane 同时读
+        // `b[(k0+kk)*N + tile_col + j]` 就是连续地址 → 一条 128B 事务覆盖整行。
+        // 反过来写（j = idx/TILE, kk = idx%TILE，lane 之间跳 N 个元素）每个 sector
+        // 只用到 2~4 字节。
+        //
+        // 实测（1024³）：非合并 2021 → 合并 **3228 GFLOPS（+60%）**；
+        // 尺寸越大差距越大（256³ 只 +16%），印证「大矩阵下 coalescing 是主杠杆」
+        // —— arXiv 2608.10103 的 Table XII 用同一个变体测到 3.1× 差距。
+        // 代价是写 shared 变成跨步（bank conflict），但 shared 带宽比 DRAM 高一个
+        // 数量级，这个交换明确划算。
         for (int idx = tid; idx < TILE * TILE; idx += 32) {
-            const int j = idx / TILE;
-            const int kk = idx % TILE;
-            sb[idx] = __float2half(b[(k0 + kk) * N + (tile_col + j)]);
+            const int kk = idx / TILE;
+            const int j = idx % TILE;
+            sb[j * TILE + kk] = __float2half(b[(k0 + kk) * N + (tile_col + j)]);
         }
         __syncthreads();
 
