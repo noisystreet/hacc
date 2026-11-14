@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **269/269**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **274/274**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -662,6 +662,32 @@
       e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**；形态断言（要求 PTX 含
       `trap;` 且不得出现 `__assertfail`）同时变红。双档都能抓。
 
+- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **274/274**（269 → 274，+5）。
+      跨仓：coolrt 加 8 条 `make_*` 声明与 8 个向量类型，hacc 加 `try_translate_make_call`。
+
+      **实现**：`make_*` 是**聚合值返回**，用 `insertelement`/`insertvalue` 直接构造，
+      不是函数调用（PTX 里不该出现 `make_*` 符号 —— 这是形态断言的判据）。
+      S3 spike 关于「IL 保留 struct 返回值」的结论在这里兑现：不需要 wmma 那种出参 ABI。
+
+      **两个坑**：
+      1. **`isAggregateType()` 对 LLVM 向量返回 false**。M3.0 的类型映射里 2/4 分量是
+         `<N x T>` 向量、3 分量才是 `{T,T,T}` struct，所以判据不能只认 aggregate ——
+         第一版就这么写，直接误报「返回类型不是聚合类型」。现在按 `isVectorTy()` /
+         `isStructTy()` 分两种落地。
+      2. 该函数一开始 CCN 13 被门禁拦下，把「按类型填聚合」抽成 `build_aggregate`
+         才降到门限内（**门禁在起作用，别绕过**）。
+
+      **新发现的语言子集缺口（已记入 C16）**：`const float3 v = make_float3(...)`
+      **编不过**，报「不支持的运算符（M1.2.3 仅覆盖算术/比较/赋值/取址/解引用/转换）」——
+      去掉 `const` 就正常。标量 const（如 `const float base = ...`）没问题，**只有聚合/向量
+      类型 + const** 触发。这条错误信息很误导（用户会以为是自己表达式写错），
+      与 C20 是同一类问题。用例暂时规避（用非 const）。
+
+      **用例**：`make_vectors.cu` 覆盖 8 个构造函数 × 逐分量断言（分量值互不相同，
+      **顺序写反必然被抓**），外加 `sizeof` 断言锁住「3 分量无 padding」的 CUDA 语义。
+      **反向验证**：把落位的值反转（索引不变）→ 数值断言**红**、形态断言**仍绿** ——
+      正好印证「字段顺序错了也编得过，只有数值能抓」。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，
@@ -676,7 +702,8 @@
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |
       | `__byte_perm` / `__funnelshift_l`·`_r` | `prmt.b32` / `shf.l`·`shf.r` | 无 | R5 |
       | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
-      | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | 需先确认**聚合（struct）值返回**能否翻译——wmma 走的是**出参 ABI**，值返回从未验证 | **S3 ✅ 已完成**：**值返回可翻译**（IL 保留函数类型 `P2 (float, float)`，调用节点 `type` 即 `P2`）；退化方案不必启用 | R5 / A.4 |
+      | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | ✅ **已完成（C23）**：`make_*` 用 insertelement/insertvalue 直接构造聚合值（**不是函数调用**）；8 个类型已补进 coolrt 头 | **S3 ✅** 已兑现（值返回可翻译） | R5 / A.4 |
+      | **`const` 聚合局部变量**（`const float3 v = ...`） | ❌ **未修（C23 新发现）**：编不过，报「不支持的运算符」，去掉 `const` 即正常。标量 const 没问题，**只有聚合/向量 + const** 触发。错误信息误导（指向表达式，实为限定符） | 无 | — |
       | 设备端 `__assertfail` | ✅ **已完成（C22，改用 `trap`）**：`cool_assert(expr)` 失败即 `trap; exit;`，host 侧 sync 拿到 719。**拿不到消息文本**，但失败即报错 | **S3 ✅** | R6 |
       | 设备端 `printf` | ❌ **否决（C22）**：`vprintf` 在纯 Driver API 加载 PTX 的路径下是**静默空桩**（返回 0、无输出，FIFO 也配过）。要做得自研输出通道 = 重造运行时 | — | R6 → **Non-Goal** |
 

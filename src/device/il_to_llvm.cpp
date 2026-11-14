@@ -1773,8 +1773,88 @@ llvm::Value* try_translate_ldg_call(an_expr_node_ptr expr, KernelContext& kc) {
     return load;
 }
 
+// 向量构造（P6 R5）：make_float3 / make_int4 / …
 // ---------------------------------------------------------------------------
-// warp 原语（P6 R4 第一批）：__shfl_down_sync / __ballot_sync
+// 这些是**聚合值返回**，由这里发射 insertvalue 链构造，不是函数调用。
+//
+// S3 spike 已确认：EDG IL 原样保留 struct 返回值（routine type 就是 `P2 (float,float)`，
+// 调用节点 type 即 `P2`）。所以**不需要 wmma 那种出参 ABI** —— 出参是声明那么写造成的，
+// 不是 IL 的限制。这条结论正是本节能用 insertvalue 实现的前提。
+struct MakeBuiltinMapping {
+    const char* name;
+    unsigned arity;
+};
+
+constexpr MakeBuiltinMapping kMakeBuiltins[] = {
+    {"make_float2", 2}, {"make_float3", 3}, {"make_float4", 4}, {"make_int2", 2},
+    {"make_int3", 3},   {"make_int4", 4},   {"make_uint3", 3},  {"make_uint4", 4},
+};
+
+const MakeBuiltinMapping* find_make_builtin(const char* name) {
+    for (const MakeBuiltinMapping& m : kMakeBuiltins) {
+        if (std::strcmp(name, m.name) == 0) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+// 把若干分量填成一个聚合值。分两种落地形态（M3.0 的类型映射决定）：
+//   2/4 分量（float2/float4/int4/uint4…）→ LLVM **向量** `<N x T>` → insertelement
+//   3 分量（float3/int3/uint3）           → LLVM **struct** `{T,T,T}` → insertvalue
+// **注意 `isAggregateType()` 对向量返回 false**，不能拿它当判据 ——
+// 第一版就是这么写的，会误报「返回类型不是聚合类型」。
+//
+// 用 poison 打底再逐个插入：语义是「未填的字段不可读」；将来若实参个数与字段数不符，
+// 会在 LLVM verifier 阶段立刻暴露，而不是静默补零。
+llvm::Value* build_aggregate(llvm::Type* agg_ty, const std::vector<llvm::Value*>& args,
+                             unsigned arity, an_expr_node_ptr expr, KernelContext& kc) {
+    llvm::Value* agg = llvm::PoisonValue::get(agg_ty);
+    if (agg_ty->isVectorTy()) {
+        for (unsigned i = 0; i < arity; ++i) {
+            agg = kc.builder.CreateInsertElement(agg, args[i], i);
+        }
+        return agg;
+    }
+    if (!agg_ty->isStructTy() && !agg_ty->isArrayTy()) {
+        fail("make_* 的目标类型既不是向量也不是聚合（内部错误）", expr->position);
+    }
+    for (unsigned i = 0; i < arity; ++i) {
+        agg = kc.builder.CreateInsertValue(agg, args[i], i);
+    }
+    return agg;
+}
+
+llvm::Value* try_translate_make_call(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr callee = expr->variant.operation.operands;
+    if (callee == nullptr || callee->kind != enk_routine) {
+        return nullptr;
+    }
+    a_routine_ptr r = callee->variant.routine.ptr;
+    const char* name = (r != nullptr) ? r->source_corresp.name : nullptr;
+    if (name == nullptr) {
+        return nullptr;
+    }
+    const MakeBuiltinMapping* mapping = find_make_builtin(name);
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+
+    std::vector<llvm::Value*> args = translate_builtin_args(callee, kc);
+    if (args.size() != mapping->arity) {
+        fail(std::string(name) + " 需要 " + std::to_string(mapping->arity) + " 个实参（实际 " +
+                 std::to_string(args.size()) + " 个）",
+             expr->position);
+    }
+
+    // 返回类型就是那个聚合（详情与两种落地形态见 build_aggregate）。
+    llvm::Type* agg_ty = map_type(expr->type, kc.ctx);
+    if (agg_ty == nullptr) {
+        fail(std::string(name) + " 的返回类型为空（内部错误）", expr->position);
+    }
+    return build_aggregate(agg_ty, args, mapping->arity, expr, kc);
+}
+
 // ---------------------------------------------------------------------------
 // 九条内建全部落地。最初先做 2 条（down / ballot）验通了「按实参类型选 intrinsic」
 // 这条路，其余 7 条再按同一套铺开 —— 这个顺序值得保留：分派机制先验证，批量铺开才安全。
@@ -2559,7 +2639,8 @@ using CallTranslator = llvm::Value* (*)(an_expr_node_ptr expr, KernelContext& kc
 constexpr CallTranslator kCallTranslators[] = {
     try_translate_atomic_call, try_translate_wmma_call,     try_translate_math_call,
     try_translate_int_call,    try_translate_sync_red_call, try_translate_builtin_call,
-    try_translate_ldg_call,    try_translate_warp_call,     try_translate_device_call,
+    try_translate_ldg_call,    try_translate_make_call,     try_translate_warp_call,
+    try_translate_device_call,
 };
 
 llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {

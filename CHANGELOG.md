@@ -6,6 +6,24 @@
 
 ### Added
 
+- **向量构造 `make_*`（P6 R5，C23）**：`make_float2/3/4`、`make_int2/3/4`、`make_uint3/4`
+  由 `coolicc` 识别后**直接构造聚合值**（`insertelement` / `insertvalue`），**不是函数调用**
+  —— 形态断言的判据就是「PTX 里不出现 `make_*` 符号」。
+  S3 spike 关于「IL 保留 struct 返回值」的结论在此兑现：不需要 wmma 那种出参 ABI。
+
+  **两个坑**：① `isAggregateType()` 对 LLVM **向量返回 false** —— M3.0 的类型映射里
+  2/4 分量是 `<N x T>` 向量、3 分量才是 `{T,T,T}` struct，只认 aggregate 会误报
+  「返回类型不是聚合类型」；② 该函数一开始 CCN 13 被门禁拦下，拆出 `build_aggregate`
+  才降到门限内。
+
+  **新发现的语言子集缺口**：`const float3 v = make_float3(...)` **编不过**，
+  报「不支持的运算符」，去掉 `const` 即正常（标量 const 没问题，只有聚合/向量 + const
+  触发）。错误信息误导，已记入 `docs/TODO.md` C16 表，用例暂时规避。
+
+  用例 `make_vectors.cu`：8 个构造函数 × 逐分量断言（分量值互不相同，顺序写反必然被抓）+
+  `sizeof` 断言锁住「3 分量无 padding」。**反向验证**：把落位的值反转 → 数值断言**红**、
+  形态断言**仍绿**，印证「字段顺序错了也编得过，只有数值能抓」。`make check` 274/274。
+
 - **设备端断言 `cool_assert(expr)`（C22）；`printf` 经实测**否决**为 Non-Goal**：
   断言失败即发射 PTX `trap; exit;`，host 侧 `coolDeviceSynchronize` 拿到
   `coolErrorLaunchFailure`(719)。**拿不到断言消息文本**，但保证「失败即报错、不静默错值」。
