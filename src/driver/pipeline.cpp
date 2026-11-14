@@ -256,12 +256,6 @@ std::vector<std::string> build_coolfe_host_args(const PipelineOptions& opts,
     return args;
 }
 
-std::vector<std::string> build_coolicc_args(const PipelineOptions& opts,
-                                            const std::string& cil_path) {
-    // coolicc --from-il -arch=sm_XX -o <ptx> <cil>
-    return {"--from-il", "-arch=" + opts.arch, "-o", opts.output_path, cil_path};
-}
-
 std::vector<std::string> build_host_compile_args(const PipelineOptions& opts,
                                                  const std::vector<std::string>& host_paths) {
     // <host-cxx> -std=c++20 <host.cpp ...> -I<coolrt>/include -I<hacc>/include
@@ -348,7 +342,9 @@ bool run_host_only_stage(const PipelineOptions& opts, const std::string& cil,
 bool run_device_stage(const PipelineOptions& opts, const std::string& cil, const std::string& ptx,
                       PipelineResult* result) {
     std::vector<std::string> argv = {resolve_coolicc_path(opts)};
-    std::vector<std::string> cc_args = {"--from-il", "-arch=" + opts.arch, "-o", ptx, cil};
+    // 端到端固定 -O2（C27）：hacc 此前**不做任何 IR 优化**，SGEMM 只有峰值 ~5%（C26）。
+    // 开 O2 后 +30%。golden 形态测试直接调 coolicc、走默认 -O0，不受影响。
+    std::vector<std::string> cc_args = {"--from-il", "-arch=" + opts.arch, "-O2", "-o", ptx, cil};
     for (const auto& a : cc_args) {
         argv.push_back(a);
     }

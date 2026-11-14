@@ -28,6 +28,7 @@ constexpr const char* kUsage =
     "  --emit=llvm-ir  --from-il 时输出 LLVM IR 文本而非 PTX（M4.2；用于属性降级的 IR 层校验）\n"
     "  --from-il       输入为 EDG 二进制 IL（.cil），先翻译为 LLVM IR 再发射（M1.2.2）\n"
     "  -arch=sm_XX     目标架构（默认 sm_80，见 B1）\n"
+    "  -O0..-O3        IR 优化级别（默认 -O0：保持翻译层原样，便于形态断言）\n"
     "  -o <file>       输出文件（默认 stdout）\n"
     "  --version       打印版本\n"
     "  -h, --help      打印本帮助\n"
@@ -50,6 +51,26 @@ struct Options {
     bool from_il = false;      // M1.2.2：输入为 EDG 二进制 IL（.cil）
     hacc::device::NvptxOptions nvptx;
 };
+
+// 解析**代码生成选项**：`-arch=sm_XX` 与 `-O<n>`（0..3）。命中返回 true。
+//
+// `-O` 默认 **0**：golden 形态断言依赖「翻译层原样出产物」—— 一优化，`and`/`or`/`xor`
+// 这类会被常量折叠，形态断言就抓不到「某内建确实映射成了某条 PTX」（实测 13 条会红，
+// 而数值 e2e 全过）。hacc 驱动在端到端编译时显式传 -O2 拿性能（C27）。
+bool parse_codegen_option(const char* a, hacc::device::NvptxOptions* nvptx) {
+    if (std::strncmp(a, "-arch=", 6) == 0) {
+        nvptx->arch = a + 6;
+        return true;
+    }
+    if (std::strncmp(a, "-O", 2) != 0) {
+        return false;
+    }
+    if (a[2] < '0' || a[2] > '3' || a[3] != '\0') {
+        return false;
+    }
+    nvptx->opt_level = a[2] - '0';
+    return true;
+}
 
 // 处理立即返回的选项（--version / -h / --help）。
 // 命中则打印并返回 true（调用方应 return 0）。
@@ -85,8 +106,7 @@ int parse_args(int argc, char** argv, Options* out) {
         if (handle_immediate_option(a)) {
             return 0;
         }
-        if (std::strncmp(a, "-arch=", 6) == 0) {
-            out->nvptx.arch = a + 6;
+        if (parse_codegen_option(a, &out->nvptx)) {
             continue;
         }
         if (std::strcmp(a, "-o") == 0 && i + 1 < argc) {

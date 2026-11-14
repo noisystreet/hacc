@@ -481,6 +481,21 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_sg_ptx}")
             set_tests_properties(golden_device_il_to_ptx_sgemm_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_sgemm)
+
+            # C27：端到端必须**真的**开了 -O2。做法：同一输入分别走 hacc（驱动固定传 -O2）
+            # 与 coolicc 默认 -O0，产物必须不同。若哪天 -O2 又没传进去，这条会红。
+            # 这个检查是有来由的：第一次改的时候改到了**死代码** build_coolicc_args 上，
+            # 跑起来毫无异常、只是性能没变 —— 靠对比中间产物才发现的。
+            # 用脚本而非 `ctest DEPENDS` 串两步：DEPENDS 只保证顺序、**不重跑依赖**，
+            # 靠上一条用例遗留的产物会得到假绿（第一版反向验证时没变红，就是这么来的）。
+            add_test(NAME e2e_hacc_opt_level_applied
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_opt_level_applied.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "$<TARGET_FILE:coolfe++>"
+                        "$<TARGET_FILE:coolicc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/sgemm.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_BINARY_DIR}/optcheck")
         endif()
 
         # C22 / coolrt R6 的一半：设备端断言 cool_assert → PTX trap。

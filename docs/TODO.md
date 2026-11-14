@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **280/280**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **281/281**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -662,7 +662,7 @@
       e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**；形态断言（要求 PTX 含
       `trap;` 且不得出现 `__assertfail`）同时变红。双档都能抓。
 
-- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **280/280**（269 → 274，+5）。
+- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **281/281**（269 → 274，+5）。
       跨仓：coolrt 加 8 条 `make_*` 声明与 8 个向量类型，hacc 加 `try_translate_make_call`。
 
       **实现**：`make_*` 是**聚合值返回**，用 `insertelement`/`insertvalue` 直接构造，
@@ -688,7 +688,7 @@
       **反向验证**：把落位的值反转（索引不变）→ 数值断言**红**、形态断言**仍绿** ——
       正好印证「字段顺序错了也编得过，只有数值能抓」。
 
-- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **280/280**
+- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **281/281**
       （测试数不变：修复体现在 `make_vectors.cu` **恢复 `const` 写法**，它因此成为回归）。
       纯 hacc 侧，coolrt 零改动。
 
@@ -711,7 +711,7 @@
       **把 `@<addr>` 规范化再 diff**（直接 diff 会因为地址不同产生上万行噪声），
       再按 `operation.kind` 做计数差 —— 一步就定位到具体是哪个 `eok_`。
 
-- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **280/280**（274 → 275，+1 diag）。
+- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **281/281**（274 → 275，+1 diag）。
 
       **动机**：C20 / C22 / C24 三次都栽在同一类坑上 —— 报「不支持的运算符」+ 一份笼统
       清单，用户无法判断是**自己写法越界**还是**编译器没收录**，只能靠猜；
@@ -732,7 +732,7 @@
       用例 `diag_operator_named`：正则要求运算符名**带引号**出现，一旦退化回笼统文案立刻红。
       反向验证：把文案改回旧版 → 测试红；恢复 → 绿。
 
-- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **280/280**（275 → 280，+5）。
+- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **281/281**（275 → 280，+5）。
 
       目的不是「实现 GEMM 库」，而是**用真实负载量出脚手架的实际上限**，
       顺便把语言子集的边界撞出来。结论：**能跑、数值正确，但只有峰值算力的 ~5%**。
@@ -772,6 +772,45 @@
 
       **对 coblas/codnn 的直接含义**：f32 路线现在可以开工，但预期上限就是峰值的几个百分点；
       要真正可用，优先级是 `#pragma unroll` > 寄存器分块 > `half` 类型 > `cp.async`。
+
+- [x] **C27 接入 LLVM 优化 pipeline（O2），端到端默认开启** —— `make check` **281/281**（280 → 281，+1）。
+
+      **根因比「缺 `#pragma unroll`」更深一层**：`emit_ptx` 里 `parse_ir_module` 之后
+      直接 `addPassesToEmitFile`，**从来不做任何 IR 优化** —— 等价 `-O0`。
+      所以循环不展开只是表象，LICM / instcombine / GVN / mem2reg 全都没跑。
+      这也是 C26 里 SGEMM 只有峰值 5% 的主因。
+
+      **收益（SGEMM，RTX 4060 Laptop，N=1024）**：
+
+      | 版本 | O0 | O2 |
+      | --- | --- | --- |
+      | naive | 499 GFLOPS | 906 GFLOPS |
+      | tiled TILE=32 | 831 GFLOPS | **~900–1080**（多次测量有波动） |
+
+      **关键设计：分档，而不是一刀切开优化。**
+
+      一开 O2，**13 条 golden 形态断言立刻变红**（`bitwise_and`、`compound_or`、
+      `logical_ptr_shortcircuit` 等），而**数值 e2e 全过**。原因是优化把
+      `and`/`or`/`xor` 这类常量折叠掉了 —— 形态断言本来就依赖「翻译层原样出产物」。
+
+      所以：
+
+      - **`coolicc` 默认 `-O0`**（golden 形态测试直接调它，验证翻译层）
+      - **`hacc` 端到端固定传 `-O2`**（`run_device_stage`），拿性能
+      - `coolicc` 新增 `-O0..-O3` 参数，为将来留手
+
+      **两个坑**：
+      1. **第一次改到了死代码上**。`build_coolicc_args()` 只有定义、**从未被调用**
+         （真正路径在 `run_device_stage` 里内联拼参数）。改完跑起来毫无异常、
+         只是性能没变 —— 靠 `diff` 中间产物（hacc 产物 == O0 产物）才发现。
+         死代码已删除，避免下次再踩。
+      2. **`ctest DEPENDS` 只保证顺序、不重跑依赖**。第一版把「生成 hacc 产物」和
+         「比较」拆成两个 test 用 DEPENDS 串，反向验证时**不变红**（比的是上次遗留文件）。
+         改成自包含脚本 `tests/scripts/check_opt_level_applied.sh`（自己生成两份产物）
+         才有效。**这是一条通用教训**：涉及产物比较的断言必须自包含。
+
+      **用例**：`e2e_hacc_opt_level_applied` —— 同一 `.cu` 分别走 hacc（-O2）与
+      coolicc（-O0），两份 PTX 必须不同。反向验证：去掉 `-O2` → **红**；恢复 → 绿。
 
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +

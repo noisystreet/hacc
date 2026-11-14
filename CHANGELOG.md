@@ -41,6 +41,27 @@
   *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
   再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
 
+### Changed
+
+- **接入 LLVM 优化 pipeline，端到端默认 -O2（C27）**。`emit_ptx` 此前 `parse_ir_module`
+  之后直接 `addPassesToEmitFile`，**从来不做任何 IR 优化**（等价 `-O0`）——
+  循环不展开只是表象，LICM / instcombine / GVN 全都没跑。这是 SGEMM 只有峰值 5% 的主因。
+
+  **分档而不是一刀切**：一开 O2，13 条 golden 形态断言立刻变红（`and`/`or`/`xor`
+  被常量折叠），而数值 e2e 全过。故：
+
+  - `coolicc` 默认 `-O0`（golden 形态测试直接调它，验证翻译层），新增 `-O0..-O3` 参数
+  - `hacc` 端到端固定传 `-O2`（`run_device_stage`）
+
+  **收益**：SGEMM tiled TILE=32 从 831 → 约 900–1080 GFLOPS（多次测量有波动）。
+
+  **顺带清掉**：`build_coolicc_args()` 是从未被调用的死代码 —— 第一次改就改在它上面，
+  跑起来毫无异常只是性能没变，靠 diff 中间产物才发现。已删除。
+
+  用例 `e2e_hacc_opt_level_applied`：同一 `.cu` 分别走 hacc(-O2) 与 coolicc(-O0)，
+  两份 PTX 必须不同。**脚本自包含**（自己生成两份产物）—— 第一版用 ctest DEPENDS 串两步，
+  反向验证时不变红（DEPENDS 只保证顺序、不重跑依赖，比的是遗留文件）。
+
 ### Added
 
 - **向量构造 `make_*`（P6 R5，C23）**：`make_float2/3/4`、`make_int2/3/4`、`make_uint3/4`
