@@ -531,6 +531,59 @@ llvm::Value* variable_address(a_variable_ptr var, KernelContext& kc) {
         "其他文件作用域变量也暂不支持");
 }
 
+// `eok_*` → 人类可读名字。EDG 自带 `db_operator_names[]`（`il_def.h`），
+// 不必自己维护一张上百项的映射表，也不会随 EDG 升级而漂移。
+//
+// **为什么要这个**：诊断文案的价值全在「说出具体是哪个运算符」。
+// C20（bool）、C22（断言）、C24（const 聚合）三次都是同一类坑 ——
+// 报「不支持的运算符」+ 一份笼统清单，用户无法判断是**自己写错**还是
+// **编译器没收录**，只能靠猜。现在直接把 eok_ 名字打出来，一眼可辨。
+const char* operator_name(an_expr_operator_kind op) {
+    const int index = static_cast<int>(op);
+    if (index < 0 || index > static_cast<int>(eok_last)) {
+        return "（越界的 eok_）";
+    }
+    const char* name = db_operator_names[index];
+    return (name != nullptr) ? name : "（无名的 eok_）";
+}
+
+// 同一运算符在 **IL 文本**里的写法。`db_operator_names` 给人看的是
+// `class rvalue adjust` 这种带空格的短语，而 `--emit-il-text` 输出的是
+// `eok_class_rvalue_adjust`。两者只差「空格 → 下划线」和前缀，
+// 顺手转换出来，用户就能直接拿它去 grep IL，而不是干瞪眼。
+//
+// **符号类运算符**（`?`、`->`、`[]` 等）没有对应的 `eok_` 标识符形状
+// （真实标识符是 `eok_conditional` 之类，与符号名没有机械对应），
+// 硬拼成 `eok_?` 只会误导 —— 这类返回空串，调用方省略该段。
+std::string operator_il_name(an_expr_operator_kind op) {
+    const char* name = operator_name(op);
+    const bool starts_with_letter = name != nullptr && ((name[0] >= 'a' && name[0] <= 'z') ||
+                                                        (name[0] >= 'A' && name[0] <= 'Z'));
+    if (!starts_with_letter) {
+        return std::string();
+    }
+    std::string result = "eok_";
+    for (const char* p = name; *p != '\0'; ++p) {
+        result += (*p == ' ') ? '_' : *p;
+    }
+    return result;
+}
+
+// 统一构造「不支持的运算符」诊断。**必须说出具体是哪个运算符**：
+// 笼统地说一句「不支持的运算符」，用户无法判断是自己写法越界，还是编译器没收录，
+// 只能靠猜（C20 / C22 / C24 三次都栽在这上面）。
+std::string unsupported_operator_message(an_expr_operator_kind op) {
+    std::string message = "不支持的运算符 \"";
+    message += operator_name(op);
+    message += "\"";
+    const std::string il_name = operator_il_name(op);
+    if (!il_name.empty()) {
+        message += "（IL 中记作 " + il_name + "）";
+    }
+    message += "；子集尚未收录（可能是写法超出 M1.2.3，也可能是该运算符没实现）";
+    return message;
+}
+
 // 把表达式翻译为「地址」（lvalue）。支持变量、*p、a[i] 与成员访问（含嵌套）。
 llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
     if (expr == nullptr) {
@@ -567,7 +620,7 @@ llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
             // 左值路径直接透传操作数的地址。
             return translate_expr_address(expr->variant.operation.operands, kc);
         default:
-            fail("不支持的左值表达式（仅支持变量、*p、a[i] 与成员）");
+            fail("左值上下文：" + unsupported_operator_message(expr->variant.operation.kind));
     }
 }
 
@@ -2703,7 +2756,7 @@ llvm::Value* translate_operation(an_expr_node_ptr expr, KernelContext& kc) {
             return entry.handler(op, expr, kc);
         }
     }
-    fail("不支持的运算符（M1.2.3 仅覆盖算术/比较/赋值/取址/解引用/转换）");
+    fail(unsupported_operator_message(op));
 }
 
 // 表达式翻译主体：按 kind 分派（不含位置补全，见 translate_expr）。

@@ -403,6 +403,14 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_shared.cu"
                         "${HACC_COOLRUNTIME_INCLUDE}" "6")
+            # C25：诊断必须说出**具体是哪个运算符**，而不是笼统一句「不支持的运算符」。
+            # 正则要求运算符名带引号出现（`"?"`），正好锁住「有名字」这件事；
+            # 若将来退化成不带名字的旧文案，这条会立刻变红。
+            add_test(NAME diag_operator_named
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_fail.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \"\\?\"")
         endif()
 
         # P6 R5：向量构造 make_*（聚合值返回 → insertvalue 链，不是函数调用）。
