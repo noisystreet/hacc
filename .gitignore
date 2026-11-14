@@ -23,6 +23,15 @@ compile_commands.json
 *.cil
 *.il.txt
 
+# hacc 中间产物的另一半命名（`<stem>.hacc.il` / `.hacc.cpp` / `.hacc.stub.cpp` /
+# `.hacc.gen.cpp`，见 README 的产物表）。`-keep` 或编译失败时它们落在 cwd。
+# **只忽略仓根**：`tests/golden/host/*.hacc.cpp` 是有意入库的 golden 输入，
+# 用 `*.hacc.cpp` 会把它一起挡掉。
+/*.hacc.il
+/*.hacc.cpp
+/*.hacc.stub.cpp
+/*.hacc.gen.cpp
+
 # Local configuration
 .env
 .env.local
