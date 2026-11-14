@@ -450,6 +450,40 @@ enk_operation (eok_call)               # 调用表达式
 （`%tid.x` / `%ctaid.x` / `%ntid.x` / `%nctaid.x` 等），**无需依赖 EDG 特殊标记**——
 与 A2 决策 (a)「按 name 匹配」一致。
 
+## 5.7 `extern __shared__`（动态共享内存）—— S2 spike（2026-11-14）
+
+`extern __shared__ int s_ext[];` 在 IL 里是 **file-scope variable**，关键字段：
+
+| 字段 | 值 | 含义 |
+| --- | --- | --- |
+| `storage_class` | `sc_extern` | 与静态 `__shared__` 区分 |
+| `type` → `kind: tk_array` | `incomplete: TRUE`、`number_of_elements: 0` | **「长度未知」就长这样** |
+| `element_type` | `int`；数组类型 `alignment: 4` | 元素类型 / 对齐仍可读到 |
+| `attributes` | `cool_shared`（`kind: unrecognized` / `family: gnu` / `syntactic_location: specifier`） | 与静态共享内存同名属性 |
+
+**翻译含义**：判据是 `cool_shared` 属性 + `tk_array` + `incomplete`，**不靠名字**。
+hacc 应生成 `addrspace(3)` 的 **extern** 全局（大小由启动参数 `sharedMem` 决定），
+而不是 `internal` + 具体长度。**别把 `number_of_elements: 0` 当「零长数组」**——
+它是「长度未知」的哨兵，与真正的空数组无法从这个字段区分，须结合 `incomplete`。
+
+## 5.8 可变参调用与聚合值返回 —— S3 spike（2026-11-14）
+
+**聚合（struct）值返回是 IL 原生支持的**：
+
+- routine `type` 直接是 `P2 (float, float)`（**不是** `void (P2*, float, float)`），
+  `defined: TRUE`、`function_def_number: 2`、`memory_region: 3`；
+- 调用点 `eok_call` 节点自身 `type` 就是 `P2`。
+
+→ wmma 内建走「出参 ABI」是**声明那么写**，不是 IL 的限制；`make_float3` 这类值返回可做。
+
+**可变参实参完整保留**：
+
+- routine `type` 里 `...` 可见：`int (const char *, ...)`；
+- `eok_call` 的 `operands` **只指向被调用者**（`enk_routine` 节点），实参挂在该节点的
+  `next` 链上。实测 `printf("n=%d\n", n)` 的链为
+  `printf → "n=%d\n" → n → NULL` —— 个数与类型都能静态取到。
+- 链路上可能夹带 `compiler_generated: TRUE` 的中间节点（字符串退化成的 `const char *`），
+  遍历计数实参时要按 `kind` 过滤，否则会多算。
 
 ## 6. 待补充（后续阶段）
 

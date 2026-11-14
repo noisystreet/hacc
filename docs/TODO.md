@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **231/231**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **254/254**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -537,15 +537,15 @@
 
       | 缺口 | hacc 侧要做 | 前置 | coolrt 对应 |
       | --- | --- | --- | --- |
-      | **warp 原语**（`__shfl_*_sync` / `__ballot_sync` / `__any·all_sync` / `__syncwarp` / `__activemask`） | 新增 `try_translate_warp_call`，挂进 `kCallTranslators`；**难点是按实参类型选 intrinsic**（`i32`/`f32`/`b32` 变体），不在声明 | **S1 spike**：`llvm.nvvm.shfl.sync.*` 的准确名、`mask` 是否为显式操作数 | R4 / A.3 |
-      | **动态共享内存** `extern __shared__ T s[]` | 目前**只有静态路径**（`cool_shared` 属性 → `addrspace(3)` internal 全局；已核实 `src/` 内无 extern 分支）。需按启动参数 `sharedMem` 生成 extern 全局 + 正确对齐 | **S2 spike**：EDG IL 里 extern 数组的长度/对齐如何表达 | R7（`coolLaunchKernel(sharedMem)` 已有） |
+      | **warp 原语**（`__shfl_*_sync` / `__ballot_sync` / `__any·all_sync` / `__syncwarp` / `__activemask`） | 新增 `try_translate_warp_call`，挂进 `kCallTranslators`；**难点是按实参类型选 intrinsic**（`i32`/`f32`/`b32` 变体），不在声明 | **S1 ✅ 已完成**：真名 `llvm.nvvm.shfl.sync.{idx,up,down,bfly}.{i32,f32}`，4 参数且 `mask` 是**显式操作数**（3 参数版直接报错）；**i64/f64 无 intrinsic**（须拆两个 b32） | R4 / A.3 |
+      | **动态共享内存** `extern __shared__ T s[]` | 目前**只有静态路径**（`cool_shared` 属性 → `addrspace(3)` internal 全局；已核实 `src/` 内无 extern 分支）。需按启动参数 `sharedMem` 生成 extern 全局 + 正确对齐 | **S2 ✅ 已完成**：IL 用 `tk_array` + `incomplete: TRUE` + `number_of_elements: 0` + `sc_extern` 表达，并带 `cool_shared` 属性 —— 与静态 `__shared__`（有长度、非 extern）**可判别**，R7 可做 | R7（`coolLaunchKernel(sharedMem)` 已有） |
       | `__syncthreads_count` / `_and` / `_or` | ✅ **已完成**：`bar.red.*` 一条指令。**两个坑**：① LLVM 19 无 `llvm.nvvm.bar.red.*` intrinsic（生成未定义 call）→ 改用 `llvm::InlineAsm`（全仓唯一一处）；② `bar.red` 是**三个**操作数 `d, a, c`（中间是参与线程数，`0` = 取块大小），少一个只在 ptxas 阶段报 `Arguments mismatch`。用例 `sync_red.cu` | 无 | R7 |
       | `__ldg` **向量重载**（`float4` / `int4` / `uint4`） | ✅ **已完成**：hacc 侧**零改动**（load 宽度由 `expr->type` 决定），只加声明 + 用例。golden 追加 `ld.global.nc.v4` | 无 | A.4 |
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |
       | `__byte_perm` / `__funnelshift_l`·`_r` | `prmt.b32` / `shf.l`·`shf.r` | 无 | R5 |
       | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
-      | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | 需先确认**聚合（struct）值返回**能否翻译——wmma 走的是**出参 ABI**，值返回从未验证 | **S3 spike**（另一半是可变参）；若不支持则退化为「构造后字段赋值」并改文档，**不硬上** | R5 / A.4 |
-      | 设备端 `printf` / `assert` | 与「宁可编不过、不要静默错值」的口径直接相关：**没有 assert 就没有运行期不变量检查** | **S3 spike**：EDG IL 是否保留可变参实参；拿不到即降级 Non-Goal | R6 |
+      | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | 需先确认**聚合（struct）值返回**能否翻译——wmma 走的是**出参 ABI**，值返回从未验证 | **S3 ✅ 已完成**：**值返回可翻译**（IL 保留函数类型 `P2 (float, float)`，调用节点 `type` 即 `P2`）；退化方案不必启用 | R5 / A.4 |
+      | 设备端 `printf` / `assert` | 与「宁可编不过、不要静默错值」的口径直接相关：**没有 assert 就没有运行期不变量检查** | **S3 ✅ 已完成**：**varargs 实参保留**（函数类型 `int (const char *, ...)`，`eok_call` 的 operands 链上能数到实际实参 `n`）—— 障碍不在 IL，在 hacc 侧发射与 FIFO 配置 | R6 |
 
       **建议起手顺序**（低成本高收益优先，不必按上表顺序）：
       1. ~~`__syncthreads_count/and/or` + `__ldg` 向量重载 + `roundf`~~ —— ✅ **已全部完成**
@@ -556,15 +556,71 @@
          insertelement 读-改-写）；
       3. `stmk_range_based_for`（见 C11）：`translate_statement` 已是 `kStmtTable` 查表分派，
          理论上「一个 handler + 表里一行」，正好验证该扩展点是否真如设计那样可扩展；
-      4. 三个 spike（S1/S2/S3，各自半天量级）→ 按结论给 R4/R6/R7 及 `make_*` 排序。
-         spike 结论写回 [edg-il-reference.md](edg-il-reference.md) 与
-         `coolruntime/docs/runtime-api-plan.md` §5。
-         **S1 已提前拿到一条实测**：`llvm.nvvm.bar.red.*` 不存在（见上表），
-         说明「NVVM intrinsic 名先验后写」这条纪律对 warp 原语同样适用。
+      4. ~~三个 spike（S1/S2/S3，各自半天量级）~~ —— ✅ **已全部完成**（2026-11-14）。
+         结论见下节，并已写回 [edg-il-reference.md](edg-il-reference.md) 与
+         `coolruntime/docs/runtime-api-plan.md` §5。现在可以按结论给 R4 / R6 / R7
+         与 `make_*` 正式排序了。
+         （S1 顺带复现了「NVVM intrinsic 名先验后写」这条纪律：`llvm.nvvm.bar.red.*`
+         不存在，`vote.*`/`activemask` 的**后缀也不是直觉那样**，见下节。）
 
       （登记依据：对两仓 TODO / plan 与 `il_to_llvm.cpp` 实际分派路径的盘点；
       另核实 `coolMallocPitch` / `coolMemcpy2D` / `coolDeviceSetLimit` / `coolModuleLoadDataEx`
       在 coolrt 头文件 **0 命中**，均未提供。）
+
+### S1 / S2 / S3 spike 结论（2026-11-14 实测；材料在 `build/spike_*`，不入库）
+
+**S1 · warp intrinsic 形态**（`build/spike_warp/`，手写 `.ll` + `llc-19 -march=nvptx64`）
+
+| 目标 | LLVM 19 intrinsic 名 | 签名 | 落到的 PTX |
+| --- | --- | --- | --- |
+| `__shfl_sync` | `llvm.nvvm.shfl.sync.idx.{i32,f32}` | `(i32 mask, T, i32 srcLane, i32 width)` | `shfl.sync.idx.b32` |
+| `__shfl_up_sync` | `llvm.nvvm.shfl.sync.up.…` | 同上 | `shfl.sync.up.b32` |
+| `__shfl_down_sync` | `llvm.nvvm.shfl.sync.down.…` | 同上 | `shfl.sync.down.b32` |
+| `__shfl_xor_sync` | `llvm.nvvm.shfl.sync.bfly.…`（**bfly，不是 xor**） | 同上 | `shfl.sync.bfly.b32` |
+| `__ballot_sync` | `llvm.nvvm.vote.ballot.sync`（**无 `.b32` 后缀**） | `(i32 mask, i1) -> i32` | `vote.sync.ballot.b32` |
+| `__any_sync` / `__all_sync` | `llvm.nvvm.vote.{any,all}.sync` | `(i32, i1) -> i1` | `vote.sync.{any,all}.pred` |
+| `__syncwarp` | `llvm.nvvm.bar.warp.sync` | `(i32 mask) -> void` | `bar.warp.sync` |
+| `__activemask` | `llvm.nvvm.activemask`（**无 `.b32`**） | `() -> i32` | `activemask.b32` |
+
+三条实测结论：
+
+1. **`mask` 是显式操作数**。按老式 3 参数签名（无 mask）声明会被 llc 直接拒
+   （`Callsite was not defined with variable arguments`）。
+2. **`vote.*` 与 `activemask` 的名字不带类型后缀**。按 `vote.ballot.sync.b32` 写，llc
+   **不报错**，而是静默生成 `.extern .func` + `call.uni` 外部调用 —— 看着编过了，实际是未定义函数。
+   **判据必须是「PTX 里没有 `.extern .func` / `call.uni`」，不是 grep 到 `vote` 字样**：
+   第一版探针正是命中了声明里的函数名而误判为全绿。
+3. **`i64`/`f64` 的 shuffle 在 LLVM 19 没有 intrinsic**（`shfl.sync.down.i64` 同样落成外部
+   call）。CUDA 对 `long long`/`double` 的 `__shfl_*` 是**拆两个 b32** 实现的；hacc 若要做
+   必须照拆，不能指望一条指令。
+
+**S2 · `extern __shared__` 的 IL 形态**（`build/spike_s2s3/`，`coolfe++ --emit-il-text`）
+
+`extern __shared__ int s_ext[];` 在 IL 里是一个 **file-scope variable**：
+
+- `storage_class: sc_extern`；`type → tk_array`
+- `incomplete: TRUE`、`number_of_elements: 0`（**「长度未知」就是这么表达的**）
+- `element_type: int`、类型 `alignment: 4`
+- 带 `cool_shared` 属性（`kind: unrecognized` / `family: gnu` / `syntactic_location: specifier`）
+
+→ 与静态 `__shared__`（有 `number_of_elements`、非 `sc_extern`）**可判别**，hacc 能据此分叉
+生成 `addrspace(3)` 的 extern 全局。**R7 的动态共享内存可做**，不是「可能整项不可做」。
+
+**S3 · 可变参 + 聚合值返回**（同目录）
+
+- **聚合值返回：可以**。`__device__ P2 mk_p2(float,float)` 的 routine `type` 是
+  `P2 (float, float)`，`function_def_number: 2`、`defined: TRUE`；调用点 `eok_call` 节点自身
+  `type` 就是 `P2`。**IL 没有把它降成「出参 ABI」** —— 所以 `make_float3` 这类值返回可行
+  （wmma 走出参，是因为内建声明那样写，不是 IL 的限制）。
+- **可变参：实参保留**。`printf` 的 routine `type` 是 `int (const char *, ...)`；`eok_call`
+  的 `operands` 指向**被调用者**，实参挂在它的 `next` 链上，实测链为
+  `printf → "n=%d\n" → n → NULL` —— **varargs 实参的个数与类型可静态取到**。
+  → R6（printf / assert）**不因 IL 表达力而需要降级**；工作量在 hacc 侧发射
+  `vprintf`/`%printf` 与 `coolDeviceSetLimit(PrintfFifoSize)` 的配套。
+
+> 方法学留档：S1 的第一版探针**误判为全绿**（grep 命中的是 `.extern .func` 声明的函数名）。
+> 这与 C15 的 `__ldg`「数值全绿、形态已错」是同一类陷阱 —— **spike 自己也要形态判据**，
+> 不能只看「llc 退出码 0」。
 
 ---
 
