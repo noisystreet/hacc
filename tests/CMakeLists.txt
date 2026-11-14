@@ -498,6 +498,38 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${CMAKE_CURRENT_BINARY_DIR}/optcheck")
         endif()
 
+        # FP16 GEMM：多 tile + K 循环累加（C32）。只保证正确性，不代表性能。
+        set(_gf_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_gemm_f16_run")
+        add_test(NAME e2e_hacc_gemm_f16_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/gemm_f16.cu"
+                    -o "${_gf_exe}")
+        add_test(NAME e2e_hacc_gemm_f16_run
+            COMMAND "${_gf_exe}")
+        set_tests_properties(e2e_hacc_gemm_f16_run PROPERTIES
+            DEPENDS e2e_hacc_gemm_f16_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "gemmf16 OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_gf_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_gemm_f16.cil")
+            set(_gf_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_gemm_f16.ptx")
+            add_test(NAME golden_frontend_gemm_f16
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_gf_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/gemm_f16.cu")
+            add_test(NAME golden_device_il_to_ptx_gemm_f16
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_gf_ptx}" "${_gf_cil}")
+            set_tests_properties(golden_device_il_to_ptx_gemm_f16 PROPERTIES
+                DEPENDS golden_frontend_gemm_f16)
+            add_test(NAME golden_device_il_to_ptx_gemm_f16_instr
+                COMMAND sh -c "grep -qF 'wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32' \"$1\" && grep -qF '.shared .align 32' \"$1\" && grep -qF 'cvt.rn.f16.f32' \"$1\""
+                        _ "${_gf_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_gemm_f16_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_gemm_f16)
+        endif()
+
         # FP16 矩阵乘：__half + wmma（C30）。验证「设备端 __float2half → shared →
         # wmma m16n16k16 → f32」整条链路，而不是用位模式表造数据。
         set(_wh_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma_half_run")

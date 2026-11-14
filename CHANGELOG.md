@@ -41,6 +41,20 @@
   *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
   再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
 
+### Added
+
+- **FP16 GEMM：多 tile + K 循环累加（C32）**：每 block = 1 warp 算一个 16×16 tile，
+  K 按 16 步循环累加，**256³ 的 65536 个元素 worst diff = 0**。
+
+  写法上唯一要注意：四个 fragment 结构体名不同是刻意的，`fc = fd` 编不过；
+  累加用指针 cast 做 in-place（`(cool_wmma_frag_c*)&fd`）。
+
+  **重要结论：朴素 FP16 只有 1427 GFLOPS，比 f32 寄存器分块版（3226）还慢。**
+  Tensor Core 的算力完全没兑现 —— 每 block 仅 1 warp（occupancy 极低）、
+  K 每步两次 `__syncthreads()`、无 double buffering、每步重载全局。
+  **拿到 mma 指令 ≠ 拿到 mma 性能**，差距在工程（多 warp 协作 tiling + pipeline），
+  不在指令。下一步该把 C28 的寄存器分块经验搬到 wmma 上。
+
 ### Fixed
 
 - **`__shared__` 的 `__attribute__((aligned(N)))` 不生效（C31）**：PTX 一直只出
