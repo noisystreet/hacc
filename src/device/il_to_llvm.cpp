@@ -560,6 +560,12 @@ llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
             }
             return addr;
         }
+        case eok_class_rvalue_adjust:
+            // C++ **类右值调整**：EDG 对 `const` 聚合的成员访问会插一层
+            // （实测：`const float3 v = ...; v.z` 比非 const 版多出恰好一个
+            //  eok_class_rvalue_adjust）。对 POD、无基类的类型它是**恒等变换**，
+            // 左值路径直接透传操作数的地址。
+            return translate_expr_address(expr->variant.operation.operands, kc);
         default:
             fail("不支持的左值表达式（仅支持变量、*p、a[i] 与成员）");
     }
@@ -2684,6 +2690,13 @@ constexpr OperationEntry kOperationTable[] = {
 // 覆盖范围即 kOperationTable 的条目；Unsupported（未归类）一律 fail loud。
 llvm::Value* translate_operation(an_expr_node_ptr expr, KernelContext& kc) {
     const an_expr_operator_kind op = expr->variant.operation.kind;
+    // C++ **类右值调整**：EDG 对 `const` 聚合的成员访问会插一层。实测
+    // `const float3 v = ...; v.z` 比起非 const 版**恰好**多出这一个 eok_，
+    // 不处理就撞「不支持的运算符」，而错误信息完全指向表达式本身（误导，同 C20）。
+    // 对 POD、无基类的类型它是**恒等变换**，直接透传操作数即可。
+    if (op == eok_class_rvalue_adjust) {
+        return translate_expr(expr->variant.operation.operands, kc);
+    }
     const OpClass cls = classify_operator(op);
     for (const OperationEntry& entry : kOperationTable) {
         if (entry.cls == cls) {

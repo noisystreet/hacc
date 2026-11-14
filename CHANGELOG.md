@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`const` 聚合局部变量（C24）**：`const float3 v = ...; v.z` 此前编不过，报
+  「不支持的运算符」，去掉 `const` 才正常。
+
+  根因不是类型映射，而是 **EDG 在成员访问上多插了一个 `eok_class_rvalue_adjust`**
+  （C++ 类右值调整）。它对 POD、无基类类型是**恒等变换**，hacc 未处理即落到兜底
+  `fail`。修法：右值与左值两条路径各加一条恒等透传。
+
+  **诊断教训（与 C20 同一类）**：错误信息指向表达式，真实成因却是限定符 —— 用户无法
+  从中猜到自己该去掉 `const`。
+
+  反向验证：移除右值特判 → `const` 版精确复现原错误、非 const 版仍正常。
+  `make_vectors.cu` 已**恢复 `const` 写法**，成为该修复的回归。`make check` 274/274。
+
+  *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
+  再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
+
 ### Added
 
 - **向量构造 `make_*`（P6 R5，C23）**：`make_float2/3/4`、`make_int2/3/4`、`make_uint3/4`

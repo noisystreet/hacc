@@ -688,6 +688,29 @@
       **反向验证**：把落位的值反转（索引不变）→ 数值断言**红**、形态断言**仍绿** ——
       正好印证「字段顺序错了也编得过，只有数值能抓」。
 
+- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **274/274**
+      （测试数不变：修复体现在 `make_vectors.cu` **恢复 `const` 写法**，它因此成为回归）。
+      纯 hacc 侧，coolrt 零改动。
+
+      **根因不是类型映射，而是 EDG 多插了一个运算符**。把两版 IL 的地址规范化后对比
+      （`plain` vs `const`，材料在 `build/spike_constagg/`），唯一差异是：
+      `eok_class_rvalue_adjust` **多出 1 个** —— 即 C++ 的「类右值调整」。
+      它对 POD、无基类的类型是**恒等变换**，hacc 没处理 → 落到「不支持的运算符」。
+
+      **修法**：右值路径（`translate_operation`）与左值路径（`translate_expr_address`）
+      各加一条恒等透传（转操作数）。
+
+      **诊断教训（与 C20 同一类）**：报的是「不支持的运算符（仅覆盖算术/比较/赋值/…）」，
+      信息完全指向表达式，真实成因却是 `const` 这个**限定符** —— 用户几乎不可能
+      从中猜到自己该去掉 `const`。
+
+      **反向验证**：移除右值特判 → `const` 版**精确复现原错误**、非 const 版仍正常；
+      恢复后全绿。
+
+      **排查手法值得复用**：两个 `.cu` 只差一个 `const`，各自 `--emit-il-text` 后
+      **把 `@<addr>` 规范化再 diff**（直接 diff 会因为地址不同产生上万行噪声），
+      再按 `operation.kind` 做计数差 —— 一步就定位到具体是哪个 `eok_`。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，
@@ -703,7 +726,7 @@
       | `__byte_perm` / `__funnelshift_l`·`_r` | `prmt.b32` / `shf.l`·`shf.r` | 无 | R5 |
       | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
       | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | ✅ **已完成（C23）**：`make_*` 用 insertelement/insertvalue 直接构造聚合值（**不是函数调用**）；8 个类型已补进 coolrt 头 | **S3 ✅** 已兑现（值返回可翻译） | R5 / A.4 |
-      | **`const` 聚合局部变量**（`const float3 v = ...`） | ❌ **未修（C23 新发现）**：编不过，报「不支持的运算符」，去掉 `const` 即正常。标量 const 没问题，**只有聚合/向量 + const** 触发。错误信息误导（指向表达式，实为限定符） | 无 | — |
+      | **`const` 聚合局部变量**（`const float3 v = ...`） | ✅ **已完成（C24）**：根因是 EDG 在成员访问上多插一个 `eok_class_rvalue_adjust`（恒等变换），左右值路径各加一条透传即可 | 无 | — |
       | 设备端 `__assertfail` | ✅ **已完成（C22，改用 `trap`）**：`cool_assert(expr)` 失败即 `trap; exit;`，host 侧 sync 拿到 719。**拿不到消息文本**，但失败即报错 | **S3 ✅** | R6 |
       | 设备端 `printf` | ❌ **否决（C22）**：`vprintf` 在纯 Driver API 加载 PTX 的路径下是**静默空桩**（返回 0、无输出，FIFO 也配过）。要做得自研输出通道 = 重造运行时 | — | R6 → **Non-Goal** |
 

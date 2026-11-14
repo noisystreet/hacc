@@ -20,16 +20,16 @@ __global__ void make_k(float* outf, int* outi, unsigned int* outu, float nf, int
     const float base = nf + t;
 
     /* 2 / 3 / 4 分量各来一份，分量互不相同，便于抓「字段顺序写反」。 */
-    float2 f2 = make_float2(base, base + 1.0f);
-    float3 f3 = make_float3(base, base + 1.0f, base + 2.0f);
-    float4 f4 = make_float4(base, base + 1.0f, base + 2.0f, base + 3.0f);
+    const float2 f2 = make_float2(base, base + 1.0f);
+    const float3 f3 = make_float3(base, base + 1.0f, base + 2.0f);
+    const float4 f4 = make_float4(base, base + 1.0f, base + 2.0f, base + 3.0f);
 
-    int2 i2 = make_int2(n, n + 1);
-    int3 i3 = make_int3(n, n + 1, n + 2);
-    int4 i4 = make_int4(n, n + 1, n + 2, n + 3);
+    const int2 i2 = make_int2(n, n + 1);
+    const int3 i3 = make_int3(n, n + 1, n + 2);
+    const int4 i4 = make_int4(n, n + 1, n + 2, n + 3);
 
-    uint3 u3 = make_uint3(un, un + 1u, un + 2u);
-    uint4 u4 = make_uint4(un, un + 1u, un + 2u, un + 3u);
+    const uint3 u3 = make_uint3(un, un + 1u, un + 2u);
+    const uint4 u4 = make_uint4(un, un + 1u, un + 2u, un + 3u);
 
     /* 构造结果参与运算并写回：x + 2y + 3z + 4w 各自独立可算。 */
     outf[t * 5 + 0] = f2.x + f2.y * 2.0f;
