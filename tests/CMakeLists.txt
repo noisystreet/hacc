@@ -498,6 +498,43 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${CMAKE_CURRENT_BINARY_DIR}/optcheck")
         endif()
 
+        # FP16 标量：__half + __float2half / __half2float（P6 R5 延伸）。
+        # __half 是 16 位 struct（不是 typedef 到 unsigned short），刻意让
+        # `h + 1.0f` 编译失败，避免静默整数运算。
+        set(_half_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_half_convert_run")
+        add_test(NAME e2e_hacc_half_convert_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/half_convert.cu"
+                    -o "${_half_exe}")
+        add_test(NAME e2e_hacc_half_convert_run
+            COMMAND "${_half_exe}")
+        set_tests_properties(e2e_hacc_half_convert_run PROPERTIES
+            DEPENDS e2e_hacc_half_convert_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "half OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_half_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_half_convert.cil")
+            set(_half_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_half_convert.ptx")
+            add_test(NAME golden_frontend_half_convert
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_half_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/half_convert.cu")
+            add_test(NAME golden_device_il_to_ptx_half_convert
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_half_ptx}" "${_half_cil}")
+            set_tests_properties(golden_device_il_to_ptx_half_convert PROPERTIES
+                DEPENDS golden_frontend_half_convert)
+            # 形态：两条转换必须真的落到 f16 专用指令上。
+            # 若退化成「只 bitcast 不转换」的假实现，数值断言会红，
+            # 但若只做了 f32 往返（等价于没截断），只有这里能抓。
+            add_test(NAME golden_device_il_to_ptx_half_convert_instr
+                COMMAND sh -c "grep -qF 'cvt.rn.f16.f32' \"$1\" && grep -qF 'cvt.f32.f16' \"$1\""
+                        _ "${_half_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_half_convert_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_half_convert)
+        endif()
+
         # C28：SGEMM 寄存器分块（每线程 TM*TN 个输出）。靠 O2 展开内层循环把 acc[]
         # 提升到寄存器，不需要编译器新特性 —— 纯库代码手法的上限探针。
         set(_sgreg_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_sgemm_reg_run")

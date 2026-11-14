@@ -584,6 +584,15 @@ std::string unsupported_operator_message(an_expr_operator_kind op) {
     return message;
 }
 
+// C++ 的**恒等调整**：EDG 在 cv 限定符相关位置插的包装层。
+// 实测撞过两个：
+//   - `const float3 v = ...; v.z` → eok_class_rvalue_adjust（C24）
+//   - `const __half h = ...` 的后续使用 → eok_lvalue_adjust（half 用例）
+// 对 POD、无基类、无引用的类型它们都是**恒等变换**。
+bool is_identity_adjust(an_expr_operator_kind op) {
+    return op == eok_class_rvalue_adjust || op == eok_lvalue_adjust;
+}
+
 // 把表达式翻译为「地址」（lvalue）。支持变量、*p、a[i] 与成员访问（含嵌套）。
 llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
     if (expr == nullptr) {
@@ -594,6 +603,9 @@ llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
     }
     if (expr->kind != enk_operation) {
         fail("不支持的左值表达式（仅支持变量、*p、a[i] 与成员）");
+    }
+    if (is_identity_adjust(expr->variant.operation.kind)) {
+        return translate_expr_address(expr->variant.operation.operands, kc);
     }
     switch (expr->variant.operation.kind) {
         case eok_indirect:
@@ -613,12 +625,6 @@ llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
             }
             return addr;
         }
-        case eok_class_rvalue_adjust:
-            // C++ **类右值调整**：EDG 对 `const` 聚合的成员访问会插一层
-            // （实测：`const float3 v = ...; v.z` 比非 const 版多出恰好一个
-            //  eok_class_rvalue_adjust）。对 POD、无基类的类型它是**恒等变换**，
-            // 左值路径直接透传操作数的地址。
-            return translate_expr_address(expr->variant.operation.operands, kc);
         default:
             fail("左值上下文：" + unsupported_operator_message(expr->variant.operation.kind));
     }
@@ -1848,6 +1854,60 @@ llvm::Value* try_translate_ldg_call(an_expr_node_ptr expr, KernelContext& kc) {
     return load;
 }
 
+// ---------------------------------------------------------------------------
+// FP16 转换（P6 R5 延伸）：__float2half / __half2float
+// ---------------------------------------------------------------------------
+// `__half` 在 coolrt 里是 `struct { unsigned short x; }` —— 刻意不用
+// `typedef unsigned short`，否则 `h1 + h2` 会**静默变成整数加法**（编译通过、结果全错）。
+// 代价是这里要做一次 struct <-> 位模式的拆装。
+//
+// 映射（spike 实测，材料 build/spike_half/f16.ll）：
+//   __float2half : fptrunc float→half → bitcast half→i16 → insertvalue 进 { i16 }
+//   __half2float : extractvalue { i16 } → bitcast i16→half → fpext half→float
+// llc 把 fptrunc/fpext 直接映射成 `cvt.rn.f16.f32` / `cvt.f32.f16`，
+// **不需要任何 NVVM intrinsic**。
+llvm::Value* try_translate_half_convert_call(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr callee = expr->variant.operation.operands;
+    if (callee == nullptr || callee->kind != enk_routine) {
+        return nullptr;
+    }
+    a_routine_ptr r = callee->variant.routine.ptr;
+    const char* name = (r != nullptr) ? r->source_corresp.name : nullptr;
+    if (name == nullptr) {
+        return nullptr;
+    }
+    const bool to_half = (std::strcmp(name, "__float2half") == 0);
+    const bool to_float = (std::strcmp(name, "__half2float") == 0);
+    if (!to_half && !to_float) {
+        return nullptr;
+    }
+
+    std::vector<llvm::Value*> args = translate_builtin_args(callee, kc);
+    if (args.size() != 1) {
+        fail(std::string(name) + " 需要 1 个实参（实际 " + std::to_string(args.size()) + " 个）",
+             expr->position);
+    }
+
+    llvm::Type* f32_ty = kc.builder.getFloatTy();
+    llvm::Type* f16_ty = kc.builder.getHalfTy();
+    llvm::Type* i16_ty = kc.builder.getInt16Ty();
+
+    if (to_half) {
+        llvm::Value* narrowed = kc.builder.CreateFPTrunc(args[0], f16_ty);
+        llvm::Value* bits = kc.builder.CreateBitCast(narrowed, i16_ty);
+        llvm::Type* agg_ty = map_type(expr->type, kc.ctx);
+        if (agg_ty == nullptr) {
+            fail("__float2half 的返回类型为空（内部错误）", expr->position);
+        }
+        llvm::Value* agg = llvm::PoisonValue::get(agg_ty);
+        return kc.builder.CreateInsertValue(agg, bits, 0);
+    }
+    // __half2float：入参是按值传的 { i16 }，取出位模式再按 half 解释。
+    llvm::Value* bits = kc.builder.CreateExtractValue(args[0], 0);
+    llvm::Value* widened = kc.builder.CreateBitCast(bits, f16_ty);
+    return kc.builder.CreateFPExt(widened, f32_ty);
+}
+
 // 向量构造（P6 R5）：make_float3 / make_int4 / …
 // ---------------------------------------------------------------------------
 // 这些是**聚合值返回**，由这里发射 insertvalue 链构造，不是函数调用。
@@ -2714,8 +2774,8 @@ using CallTranslator = llvm::Value* (*)(an_expr_node_ptr expr, KernelContext& kc
 constexpr CallTranslator kCallTranslators[] = {
     try_translate_atomic_call, try_translate_wmma_call,     try_translate_math_call,
     try_translate_int_call,    try_translate_sync_red_call, try_translate_builtin_call,
-    try_translate_ldg_call,    try_translate_make_call,     try_translate_warp_call,
-    try_translate_device_call,
+    try_translate_ldg_call,    try_translate_make_call,     try_translate_half_convert_call,
+    try_translate_warp_call,   try_translate_device_call,
 };
 
 llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
@@ -2759,11 +2819,11 @@ constexpr OperationEntry kOperationTable[] = {
 // 覆盖范围即 kOperationTable 的条目；Unsupported（未归类）一律 fail loud。
 llvm::Value* translate_operation(an_expr_node_ptr expr, KernelContext& kc) {
     const an_expr_operator_kind op = expr->variant.operation.kind;
-    // C++ **类右值调整**：EDG 对 `const` 聚合的成员访问会插一层。实测
-    // `const float3 v = ...; v.z` 比起非 const 版**恰好**多出这一个 eok_，
-    // 不处理就撞「不支持的运算符」，而错误信息完全指向表达式本身（误导，同 C20）。
-    // 对 POD、无基类的类型它是**恒等变换**，直接透传操作数即可。
-    if (op == eok_class_rvalue_adjust) {
+    // C++ 的**恒等调整**（class_rvalue_adjust / lvalue_adjust）：EDG 在 cv 限定符
+    // 相关位置插的包装层。实测 `const float3 v = ...; v.z` 比非 const 版**恰好**多出
+    // 一个 eok_class_rvalue_adjust，`const __half h` 则会多出 eok_lvalue_adjust。
+    // 都是恒等变换，直接透传；不处理就撞「不支持的运算符」，错误信息完全误导（同 C20）。
+    if (is_identity_adjust(op)) {
         return translate_expr(expr->variant.operation.operands, kc);
     }
     const OpClass cls = classify_operator(op);

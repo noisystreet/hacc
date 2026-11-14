@@ -41,6 +41,22 @@
   *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
   再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
 
+### Added
+
+- **FP16 标量 `__half` + `__float2half` / `__half2float`（C29）**。为 coblas/codnn 的
+  FP16 路线打地基。
+
+  `__half` 用 **`struct { unsigned short x; }`** 而非 `typedef unsigned short` ——
+  后者会让 `h1 + h2` **静默变成整数加法**（编译通过、结果全错），比「编不过」危险得多。
+
+  实现只发 `fptrunc` / `fpext`，llc 直接映射成 `cvt.rn.f16.f32` / `cvt.f32.f16`，
+  **不需要任何 NVVM intrinsic**。形态断言锁这两条指令。
+
+  测试里补了一条「近似值必须真的变了」：只查误差上界的话，一个「什么都不做」的
+  假实现误差恒为 0，照样全绿。反向验证：把 `fptrunc` 换成直接截位 → 数值全红。
+
+  尚未提供 f16 算术与 `__half2`；wmma 路径只要求 f16 位布局，现已满足。
+
 ### Changed
 
 - **接入 LLVM 优化 pipeline，端到端默认 -O2（C27）**。`emit_ptx` 此前 `parse_ir_module`
