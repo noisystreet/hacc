@@ -6,6 +6,10 @@
 
 ### Fixed
 
+- **`--emit=module` 不再在构建目录留下 `<stem>.ptx`**。module 模式内部会先产 PTX
+  再读它渲染 `.cpp`，但清理列表 `intermediates_for` 走了 `emit != Exe` 的早返回，
+  只清了 IL。补上 module 分支，把 PTX 一并删掉（实测曾在 `build/` 下逐次堆积）。
+
 - **shared 变量的默认对齐不再被抬到 8（L7）**。C31 为了让 `aligned(32)` 生效，
   写了 `setAlignment(max(v->alignment, 8))`，依据是当时文档里的一句
   「LLVM 对 shared 全局的默认就是 8」——**实际默认是 4**。于是裸

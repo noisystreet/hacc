@@ -512,6 +512,13 @@ std::vector<std::string> intermediates_for(EmitMode emit, const std::string& il,
         return v;  // 前端直接写 -o，无中间产物
     }
     v.push_back(il);
+    if (emit == EmitMode::Module) {
+        // module 模式内部**会产 PTX**（读它、再渲染成 .cpp），生成完就该清掉。
+        // 这里此前漏了 —— 它走了下面 `emit != Exe` 的早返回，只清 IL，
+        // 结果每次构建都在工作目录留一个 <stem>.ptx（实测在 build/ 下发现）。
+        v.push_back(ptx);
+        return v;
+    }
     if (emit != EmitMode::Exe) {
         return v;  // Ptx / Host 额外只有 IL
     }
