@@ -41,6 +41,29 @@
   *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
   再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
 
+### Added
+
+- **`--emit=module`：给库生成可链接的设备映像（C34）**。解决 coblas 报的缺口 —— hacc
+  没有可链接目标，库无法静态持有内核，只能运行时读 `.ptx` 文件。
+
+  根因比「缺 obj 输出」更具体：桩的内核名单来自**源码改写器的 `<<<>>>` 启动点扫描**，
+  纯 kernel 库（无启动调用、无 `main`）拿到空 stub。新模式改从 **PTX 的
+  `.visible .entry`** 解析名单，生成自包含的 `.cpp`：
+
+  ```cpp
+  namespace hacc_module_<stem> {
+      static const unsigned char kImage[] = {...};
+      const unsigned char* image(size_t* size);
+      const char* const* kernel_names(size_t* count);
+  }
+  ```
+
+  只依赖 `<stddef.h>`，不 include 任何 hacc 头；命名空间按 stem 派生，多 `.cu` 不冲突。
+
+  端到端验证用 coblas 的真实 SGEMM 内核：生成 → 独立编译 → 加载 → 启动 →
+  `C[0] = 384.0` 正确。用例 `e2e_module_emit` 含自包含性断言。
+  反向验证：名单改回空（模拟旧行为）→ 红。
+
 ### Changed
 
 - **FP16 GEMM：修 B 的载入 coalescing，1024³ 从 2021 → 3228 GFLOPS（C33）**。

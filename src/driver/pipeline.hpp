@@ -23,10 +23,11 @@ namespace hacc::driver {
 
 // 产物模式（对应 nvcc 的 `-ptx` 与默认「一步到可执行」等）。
 enum class EmitMode {
-    Exe,   // 可执行文件（默认，对齐 nvcc「一步到可执行」）
-    Ptx,   // 止于 PTX（对齐 nvcc `-ptx`）
-    Il,    // 止于 EDG IL（本编译器特有，供观测）
-    Host,  // 止于 host 源（拼桩之前的主机代码，供观测）
+    Exe,     // 可执行文件（默认，对齐 nvcc「一步到可执行」）
+    Ptx,     // 止于 PTX（对齐 nvcc `-ptx`）
+    Il,      // 止于 EDG IL（本编译器特有，供观测）
+    Host,    // 止于 host 源（拼桩之前的主机代码，供观测）
+    Module,  // 生成「含 PTX 数组 + 内核名单」的自包含 .cpp，供库链接（见 coblas 需求）
 };
 
 // 流水线选项。

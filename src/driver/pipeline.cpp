@@ -351,6 +351,105 @@ bool run_device_stage(const PipelineOptions& opts, const std::string& cil, const
     return run_stage(argv, "coolicc", result);
 }
 
+// ---------------------------------------------------------------------------
+// --emit=module：为**库**生成「含 PTX 数组 + 内核名单」的自包含 .cpp。
+// ---------------------------------------------------------------------------
+// 为什么需要它（见 agent_space/coblas-hacc-gaps.md 缺口 1）：
+// 现有 exe 路径的桩只为**有 `<<<>>>` 调用点**的 kernel 生成（kernel_names 来自
+// 源码改写器的启动点扫描）。纯 kernel 库既没有启动调用、也没有 main，
+// 拿到的 stub 是空串 —— 库无法静态持有设备映像，只能退化成「运行时读 .ptx 文件」。
+//
+// 这里换来源：内核名单直接从 **PTX 的 `.visible .entry`** 解析（设备侧真值），
+// 与源码里有没有调用点无关。
+
+// 从 begin 起扫一个 C 标识符，返回结束位置（不含）。
+// 抽出来只为压住 parse_entry_names 的分支数（lizard CCN 门限 10）。
+std::size_t scan_ident_end(const std::string& s, std::size_t begin) {
+    std::size_t end = begin;
+    while (end < s.size()) {
+        const char c = s[end];
+        const bool ident =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ident) {
+            break;
+        }
+        ++end;
+    }
+    return end;
+}
+
+// 从 PTX 文本提取内核入口名。只认 `.visible .entry <name>(` 形态。
+std::vector<std::string> parse_entry_names(const std::string& ptx) {
+    std::vector<std::string> names;
+    const std::string marker = ".visible .entry ";
+    std::size_t pos = ptx.find(marker);
+    while (pos != std::string::npos) {
+        const std::size_t begin = pos + marker.size();
+        const std::size_t end = scan_ident_end(ptx, begin);
+        if (end > begin) {
+            names.push_back(ptx.substr(begin, end - begin));
+        }
+        pos = ptx.find(marker, end);
+    }
+    return names;
+}
+
+// 生成 module 源。命名空间由 stem 派生 —— 一个库链多个 .cu 时各自独立、不冲突。
+std::string emit_module_source(const std::string& stem, const std::string& ptx,
+                               const std::vector<std::string>& entries) {
+    std::string out;
+    out += "// 由 hacc --emit=module 生成，请勿手改。\n";
+    out += "// 源：" + stem + ".cu\n";
+    out += "#include <stddef.h>\n\n";
+    out += "namespace hacc_module_" + stem + " {\n\n";
+    out += "static const unsigned char kImage[] = " + hacc::host::render_byte_array(ptx) + ";\n\n";
+    out += "static const char* const kKernels[] = {";
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i != 0) {
+            out += ", ";
+        }
+        out += "\"" + entries[i] + "\"";
+    }
+    out += "};\n\n";
+    out += "const unsigned char* image(size_t* size) {\n";
+    out += "    if (size != nullptr) {\n        *size = sizeof(kImage);\n    }\n";
+    out += "    return kImage;\n}\n\n";
+    out += "const char* const* kernel_names(size_t* count) {\n";
+    out += "    if (count != nullptr) {\n";
+    out += "        *count = sizeof(kKernels) / sizeof(kKernels[0]);\n";
+    out += "    }\n";
+    out += "    return kKernels;\n}\n\n";
+    out += "}  // namespace hacc_module_" + stem + "\n";
+    return out;
+}
+
+// 阶段：前端 → PTX → module 源，写到 -o。
+bool run_module_stage(const PipelineOptions& opts, const std::string& il, const std::string& ptx,
+                      PipelineResult* result) {
+    if (!run_frontend_stage(opts, il, host_path_for(opts), /*want_exe=*/false, result)) {
+        return false;
+    }
+    if (!run_device_stage(opts, il, ptx, result)) {
+        return false;
+    }
+    std::string ptx_text;
+    if (!read_file(ptx, ptx_text)) {
+        result->error = "无法读取 PTX：" + ptx;
+        return false;
+    }
+    const std::vector<std::string> entries = parse_entry_names(ptx_text);
+    if (entries.empty()) {
+        result->error = "PTX 里没有任何 .visible .entry —— 该 .cu 没有 __global__ 内核";
+        return false;
+    }
+    const std::string src = emit_module_source(stem_of(opts.input_path), ptx_text, entries);
+    if (!write_file(opts.output_path, src)) {
+        result->error = "无法写 module 源：" + opts.output_path;
+        return false;
+    }
+    return true;
+}
+
 // 阶段 3a（仅 Exe）：生成桩与编译单元（每 TU 一次，不编译）。
 // 拆成 3a/3b 是为了多 TU：桩必须逐 TU 生成，而主机编译只在最后做一次（C3）。
 bool write_stub_stage(const PipelineOptions& opts, const std::string& host, const std::string& stub,
@@ -423,15 +522,35 @@ std::vector<std::string> intermediates_for(EmitMode emit, const std::string& il,
     return v;
 }
 
-// 按 emit 模式跑阶段；全部成功返回 true。
-bool dispatch_stages(const PipelineOptions& opts, const std::string& il, const std::string& host,
-                     const std::string& stub, const std::string& gen, const std::string& ptx,
-                     PipelineResult* result) {
+// 三种「止于某产物」的模式（il / host / module）在这里统一分派。
+// 抽出来只为压住 dispatch_stages 的分支数（lizard CCN 门限 10）。
+// handled 为 true 表示本函数已把该模式跑完，调用方直接返回其结果。
+bool dispatch_terminal_mode(const PipelineOptions& opts, const std::string& il,
+                            const std::string& ptx, PipelineResult* result, bool* handled) {
+    *handled = true;
     if (opts.emit == EmitMode::Il) {
         return run_il_stage(opts, result);
     }
     if (opts.emit == EmitMode::Host) {
         return run_host_only_stage(opts, il, result);
+    }
+    if (opts.emit == EmitMode::Module) {
+        return run_module_stage(opts, il, ptx, result);
+    }
+    *handled = false;
+    return true;
+}
+
+// 按 emit 模式跑阶段；全部成功返回 true。
+bool dispatch_stages(const PipelineOptions& opts, const std::string& il, const std::string& host,
+                     const std::string& stub, const std::string& gen, const std::string& ptx,
+                     PipelineResult* result) {
+    bool handled = false;
+    if (!dispatch_terminal_mode(opts, il, ptx, result, &handled)) {
+        return false;
+    }
+    if (handled) {
+        return true;
     }
     const bool want_exe = (opts.emit == EmitMode::Exe);
     // Ptx 模式终产物就是 `-o`；Exe 模式的 PTX 是中间产物（<stem>.ptx）。

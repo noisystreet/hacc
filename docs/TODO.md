@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **301/301**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **302/302**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -662,7 +662,7 @@
       e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**；形态断言（要求 PTX 含
       `trap;` 且不得出现 `__assertfail`）同时变红。双档都能抓。
 
-- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **301/301**（269 → 274，+5）。
+- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **302/302**（269 → 274，+5）。
       跨仓：coolrt 加 8 条 `make_*` 声明与 8 个向量类型，hacc 加 `try_translate_make_call`。
 
       **实现**：`make_*` 是**聚合值返回**，用 `insertelement`/`insertvalue` 直接构造，
@@ -688,7 +688,7 @@
       **反向验证**：把落位的值反转（索引不变）→ 数值断言**红**、形态断言**仍绿** ——
       正好印证「字段顺序错了也编得过，只有数值能抓」。
 
-- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **301/301**
+- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **302/302**
       （测试数不变：修复体现在 `make_vectors.cu` **恢复 `const` 写法**，它因此成为回归）。
       纯 hacc 侧，coolrt 零改动。
 
@@ -711,7 +711,7 @@
       **把 `@<addr>` 规范化再 diff**（直接 diff 会因为地址不同产生上万行噪声），
       再按 `operation.kind` 做计数差 —— 一步就定位到具体是哪个 `eok_`。
 
-- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **301/301**（274 → 275，+1 diag）。
+- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **302/302**（274 → 275，+1 diag）。
 
       **动机**：C20 / C22 / C24 三次都栽在同一类坑上 —— 报「不支持的运算符」+ 一份笼统
       清单，用户无法判断是**自己写法越界**还是**编译器没收录**，只能靠猜；
@@ -732,7 +732,7 @@
       用例 `diag_operator_named`：正则要求运算符名**带引号**出现，一旦退化回笼统文案立刻红。
       反向验证：把文案改回旧版 → 测试红；恢复 → 绿。
 
-- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **301/301**（275 → 280，+5）。
+- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **302/302**（275 → 280，+5）。
 
       目的不是「实现 GEMM 库」，而是**用真实负载量出脚手架的实际上限**，
       顺便把语言子集的边界撞出来。结论：**能跑、数值正确，但只有峰值算力的 ~5%**。
@@ -773,7 +773,7 @@
       **对 coblas/codnn 的直接含义**：f32 路线现在可以开工，但预期上限就是峰值的几个百分点；
       要真正可用，优先级是 `#pragma unroll` > 寄存器分块 > `half` 类型 > `cp.async`。
 
-- [x] **C27 接入 LLVM 优化 pipeline（O2），端到端默认开启** —— `make check` **301/301**（280 → 281，+1）。
+- [x] **C27 接入 LLVM 优化 pipeline（O2），端到端默认开启** —— `make check` **302/302**（280 → 281，+1）。
 
       **根因比「缺 `#pragma unroll`」更深一层**：`emit_ptx` 里 `parse_ir_module` 之后
       直接 `addPassesToEmitFile`，**从来不做任何 IR 优化** —— 等价 `-O0`。
@@ -812,7 +812,7 @@
       **用例**：`e2e_hacc_opt_level_applied` —— 同一 `.cu` 分别走 hacc（-O2）与
       coolicc（-O0），两份 PTX 必须不同。反向验证：去掉 `-O2` → **红**；恢复 → 绿。
 
-- [x] **C28 SGEMM 寄存器分块 + FMA 融合** —— `make check` **301/301**（281 → 286，+5）。
+- [x] **C28 SGEMM 寄存器分块 + FMA 融合** —— `make check` **302/302**（281 → 286，+5）。
 
       在 C27 的 O2 基础上，把「每线程 1 个输出」改成 **TM×TN = 4×4 个累加器**。
       这是纯库代码手法，不需要编译器新特性 —— 靠 O2 把内层小循环展开、把 `acc[]`
@@ -858,7 +858,7 @@
       **已知盲区**：这类**性能**优化退化（比如把 TM/TN 改回 1）后，数值与形态断言
       都仍然通过 —— 只能靠人工 benchmark 发现。已在此处记录，避免误以为它有回归保护。
 
-- [x] **C29 FP16 标量：`__half` + 转换内建** —— `make check` **301/301**（286 → 291，+5）。
+- [x] **C29 FP16 标量：`__half` + 转换内建** —— `make check` **302/302**（286 → 291，+5）。
 
       为 coblas/codnn 的 FP16 路线打地基。**关键决策是类型的承载方式**：
 
@@ -890,7 +890,7 @@
       这两项要做 FP16 GEMM 的**计算**部分才需要；而 Tensor Core 路径（wmma）
       只要求数据是 f16 位布局，现在已能满足。
 
-- [x] **C30 FP16 矩阵乘：`__half` + wmma 全链路** —— `make check` **301/301**（291 → 296，+5）。
+- [x] **C30 FP16 矩阵乘：`__half` + wmma 全链路** —— `make check` **302/302**（291 → 296，+5）。
 
       验证「设备端 `__float2half` → shared → `cool_wmma_load_*` → m16n16k16 mma
       （f16×f16→f32）→ f32 输出」整条链路。**实测 worst diff = 0**（输入只用
@@ -922,7 +922,7 @@
       *写断言时照抄实测 PTX 指令名* —— 凭印象写成 `mma.sync...` 会漏（这次就漏了一次）。
 
 - [x] **C31 修 `__shared__` 的 `aligned(N)` 不生效**（C30 遗留的正确性问题）——
-      `make check` **301/301**（测试数不变，wmma_half 的形态断言加了一条）。
+      `make check` **302/302**（测试数不变，wmma_half 的形态断言加了一条）。
 
       **根因**：`__attribute__((aligned(N)))` 落在 **`a_variable::alignment`** 上
       （IL 里明确写着 `alignment: 32`），**不是** `a_type::alignment`。
@@ -947,7 +947,7 @@
       *这条已经记过一次（C27），还是又犯了 —— 凡「断言上一步产物」的测试，
       验证时必须连同生成步骤一起跑。*
 
-- [x] **C32 FP16 GEMM：多 tile + K 循环累加** —— `make check` **301/301**（296 → 301，+5）。
+- [x] **C32 FP16 GEMM：多 tile + K 循环累加** —— `make check` **302/302**（296 → 301，+5）。
 
       每 block = 1 warp 算一个 16×16 tile，grid = (N/16, M/16)，K 按 16 步循环累加。
       **正确性：256³ 的 65536 个元素 worst diff = 0**。
@@ -981,7 +981,7 @@
       **用例**：`tests/golden/e2e/gemm_f16.cu`（64³，正确性；性能只打印不断言）。
       形态断言要求 `wmma.mma...` + `.shared .align 32` + `cvt.rn.f16.f32` 同时出现。
 
-- [x] **C33 FP16 GEMM：修 B 的 coalescing（+60%）** —— `make check` **301/301**（测试数不变）。
+- [x] **C33 FP16 GEMM：修 B 的 coalescing（+60%）** —— `make check` **302/302**（测试数不变）。
 
       **只改了 4 行**（线程映射），1024³ 从 **2021 → 3228 GFLOPS**。
 
@@ -1009,6 +1009,46 @@
       **同时修正 C32 的判断**：当时写「每 block 只有 1 个 warp，occupancy 极低」
       并据此建议「堆 warp」。那篇论文的实测是「**occupancy 是吞吐的糟糕预测指标**」
       —— 它的 `int8_wmma` occupancy 最高却一直被反超。真正的问题是**访存模式**。
+
+- [x] **C34 `--emit=module`：给库生成可链接的设备映像** —— `make check` **302/302**（301 → 302，+1）。
+
+      解决 `agent_space/coblas-hacc-gaps.md` 的**缺口 1（阻塞级）**：hacc 没有可链接目标，
+      导致 `coblas` 这类库无法静态持有内核，只能退化成「运行时读 `.ptx` 文件」。
+
+      **根因**（比「没提供 obj 输出」更具体）：桩的内核名单来自**源码改写器的
+      `<<<>>>` 启动点扫描**（`launch_rewrite.cpp` 的 `step_launch`）。纯 kernel 库
+      既没有启动调用、也没有 `main`，于是 `kernel_names` 为空 →
+      `generate_stubs` 返回空串 → 拿不到任何 PTX 载体。
+
+      **修法**：新增 `--emit=module`，内核名单改从 **PTX 的 `.visible .entry`** 解析
+      （设备侧真值，与源码里有没有调用点无关），生成自包含的 `.cpp`：
+
+      ```cpp
+      namespace hacc_module_<stem> {
+          static const unsigned char kImage[] = { 0x2f, ... };
+          const unsigned char* image(size_t* size);
+          const char* const* kernel_names(size_t* count);
+      }
+      ```
+
+      **自带两个约束**：只 `#include <stddef.h>`（不依赖 hacc 任何头，库能直接编）；
+      命名空间按 stem 派生（一个库链多个 `.cu` 不冲突）。
+
+      **端到端验证**（用 coblas 的真实内核，不是玩具）：
+      `kernels/sgemm.cu` → `--emit=module` → 独立 `g++ -c`（`-Wall -Wextra -Werror` 通过）
+      → 链接 `libcoolrt` → `coolModuleLoadData` 加载 → `coolLaunchKernel` 启动 →
+      **`C[0] = 384.0`（A=2, B=3, K=64，期望 384）**。
+
+      **用例** `e2e_module_emit`：一个脚本跑完「生成 → 形态断言 → 独立编译 → 真机执行」。
+      形态断言含**自包含性检查**（生成物不得出现 `#include <hacc...>`）。
+      **反向验证**：把 `parse_entry_names` 换成返回空（模拟旧行为）→ **红**；恢复 → 绿。
+
+      **顺带**：新增的两个函数首次就把 CCN 顶到 11（门限 10），拆出
+      `scan_ident_end` 与 `dispatch_terminal_mode` 后回到门限内；测试的 `main` 也从
+      14 拆成 `validate_metadata` + `run_and_verify`。**门禁又在起作用。**
+
+      **对 coblas 的影响**：可以把「运行时读 .ptx」换成「PTX 内嵌进库」，
+      部署从「`.so` + `.ptx`」变成单个 `.so`。切换本身是 coblas 侧的活。
 
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +

@@ -639,6 +639,19 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 DEPENDS golden_device_il_to_ptx_sgemm_reg)
         endif()
 
+        # --emit=module：给「纯 kernel 库」生成含 PTX 数组的自包含 .cpp（C34）。
+        # 旧路径对无 <<<>>> 调用点的 .cu 会生成空 stub，库拿不到设备映像。
+        # 脚本内同时做形态断言 + 独立编译 + 真机执行。
+        get_filename_component(_module_coolrt_root "${HACC_COOLRUNTIME_INCLUDE}" DIRECTORY)
+        add_test(NAME e2e_module_emit
+            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_module_emit.sh"
+                    "$<TARGET_FILE:hacc>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/module_smoke.cu"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/module_smoke_main.cpp"
+                    "${_module_coolrt_root}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/modemit")
+        set_tests_properties(e2e_module_emit PROPERTIES SKIP_RETURN_CODE 77)
+
         # C22 / coolrt R6 的一半：设备端断言 cool_assert → PTX trap。
         # 形态断言要求 PTX 里真有 `trap`（而不是退化成空调用）。
         set(_e2e_assert_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_assert_fail_run")

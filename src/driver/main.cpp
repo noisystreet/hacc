@@ -107,7 +107,11 @@ bool parse_emit_value(const char* a, hacc::driver::EmitMode* out) {
         *out = hacc::driver::EmitMode::Host;
         return true;
     }
-    std::fprintf(stderr, "hacc: 未知的 --emit=%s（可选：exe / ptx / il / host）\n", v);
+    if (std::strcmp(v, "module") == 0) {
+        *out = hacc::driver::EmitMode::Module;
+        return true;
+    }
+    std::fprintf(stderr, "hacc: 未知的 --emit=%s（可选：exe / ptx / il / host / module）\n", v);
     return false;
 }
 
