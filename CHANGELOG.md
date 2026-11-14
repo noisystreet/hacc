@@ -6,6 +6,24 @@
 
 ### Added
 
+- **诊断：`extern __shared__` 不再被误报成「变量未声明」（C20）**：此前
+  `extern __shared__ int s[];` 会在内核体**使用处**报
+  「引用了未声明的变量（仅支持参数与函数内局部变量）」——行号与文案都指向
+  「变量名拼错了」，与真实成因（动态共享内存尚未支持）无关。
+
+  根因比表面深一层：file-scope `__shared__` 本来就有专条诊断，但它只查 variable 上的
+  attributes；实测这种写法的 `cool_shared` 挂在**数组 element_type 的 typeref 包装**上
+  （`variable.type → tk_array → element_type → tk_typeref(for_type_attributes)`），
+  于是漏判、继续往下翻译，最后落到兜底文案。现在属性**沿类型链查找**（限深 4 层），
+  并单独识别「`__shared__` + 元素个数 0」为动态共享内存，给出指向**声明行**的专指提示
+  （含替代写法与落地计划位置）。
+
+  兜底文案也从「引用了未声明的变量」改为枚举当前真实支持的变量类别
+  （参数 / 函数内局部变量 / 文件作用域 `__device__`·`__constant__`）。
+
+  用例 `diag_dynamic_shared`（位置指向声明行）+ `diag_dynamic_shared_hint`（文案必须走专指诊断）。
+  **反向验证**：把属性查找退回「只看 variable」→ 位置与文案断言双双变红。`make check` 261/261。
+
 - **warp 原语九条全部落地（`__shfl_{idx,up,down,xor}_sync` / `__ballot`·`__any`·`__all_sync` /
   `__syncwarp` / `__activemask`，C19）**：`coolicc` 的 `try_translate_warp_call`
   映射到 `llvm.nvvm.shfl.sync.{idx,up,down,bfly}.{i32,f32}`、`llvm.nvvm.vote.{ballot,any,all}.sync`、

@@ -523,7 +523,12 @@ llvm::Value* variable_address(a_variable_ptr var, KernelContext& kc) {
     if (it != kc.locals.end()) {
         return it->second;
     }
-    fail("引用了未声明的变量（M1.2.3 仅支持参数与函数内局部变量）");
+    // 兜底文案不要只写「未声明」：常见成因是「引用了某类尚未支持的变量」，
+    // 而「未声明」会把用户引向「名字拼错」——对编译器自身的能力边界只字不提。
+    fail(
+        "引用了当前翻译上下文里不可见的变量：目前只解析函数参数、函数内局部变量，以及文件"
+        "作用域的 __device__ / __constant__。动态共享内存（extern __shared__）尚未支持；"
+        "其他文件作用域变量也暂不支持");
 }
 
 // 把表达式翻译为「地址」（lvalue）。支持变量、*p、a[i] 与成员访问（含嵌套）。
@@ -3508,6 +3513,45 @@ llvm::GlobalVariable* emit_device_global(a_variable_ptr v, llvm::Module& module,
                                     /*AddressSpace=*/1);
 }
 
+// cool_shared 属性**沿类型链**往下找。
+//
+// 实测（`extern __shared__ T s[]` 的 IL）：属性既不在 variable 的 source_corresp 上，
+// 也不在数组类型本身，而是挂在**数组 element_type 的 typeref 包装**上：
+//     variable.type → tk_array(int []) → element_type → tk_typeref(for_type_attributes,
+//     带 cool_shared) → int
+// 只看 variable 或只剥一层都会漏判。漏判的后果不是「少报一个错」：它继续往下走，
+// 最后在内核体里以「引用了未声明的变量」报出来，把用户引向「变量名拼错」的错误方向。
+bool type_has_shared_attribute(a_type_ptr t, int depth = 0) {
+    if (t == nullptr || depth > 4) {
+        return false;
+    }
+    if (has_attribute(t->source_corresp.attributes, kCoolSharedAttributeName)) {
+        return true;
+    }
+    if (t->kind == tk_array) {
+        return type_has_shared_attribute(t->variant.array.element_type, depth + 1);
+    }
+    if (t->kind == tk_typeref) {
+        return type_has_shared_attribute(t->variant.typeref.type, depth + 1);
+    }
+    return false;
+}
+
+bool has_shared_attribute(a_variable_ptr v) {
+    if (has_attribute(v->source_corresp.attributes, kCoolSharedAttributeName)) {
+        return true;
+    }
+    return type_has_shared_attribute(v->type);
+}
+
+// 「动态共享内存」= __shared__ + 不完整数组（`extern __shared__ T s[]`）。
+// 判据用「元素个数为 0」而不是 `incomplete` 字段：前者是 hacc 里已有的用法
+// （map_array_type 就以 n == 0 判不完整数组），不引入新的字段依赖。
+bool is_dynamic_shared_var(a_variable_ptr v) {
+    return has_shared_attribute(v) && v->type != nullptr && v->type->kind == tk_array &&
+           v->type->variant.array.variant.number_of_elements == 0;
+}
+
 // 文件作用域变量：__shared__ 报错（CUDA 不允许）；__constant__ / __device__ 发射全局。
 // 结果填入两张表，供内核翻译解析变量引用。
 void emit_file_scope_globals(
@@ -3515,8 +3559,17 @@ void emit_file_scope_globals(
     std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* constant_globals,
     std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* device_globals) {
     for (a_variable_ptr v = file_scope->variables; v != nullptr; v = v->next) {
+        // 动态共享内存单独给诊断：它是**合法的 CUDA 写法、只是 hacc 尚未支持**，
+        // 与「__shared__ 不能放文件作用域」是两件不同的事，不能混为一条提示。
+        if (is_dynamic_shared_var(v)) {
+            fail(
+                "动态共享内存（extern __shared__ T s[]）尚未支持：目前只处理编译期定长的 "
+                "__shared__ 数组。请改用静态长度（__shared__ T s[N]）；落地计划见 "
+                "docs/TODO.md C16 与 coolrt 的 R7",
+                v->source_corresp.decl_position);
+        }
         an_attribute_ptr attrs = v->source_corresp.attributes;
-        if (has_attribute(attrs, kCoolSharedAttributeName)) {
+        if (has_shared_attribute(v)) {
             fail("__shared__ 变量不能声明在文件作用域（仅允许内核内）",
                  v->source_corresp.decl_position);
         }

@@ -405,6 +405,27 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${HACC_COOLRUNTIME_INCLUDE}" "6")
         endif()
 
+        # C16 诊断质量：动态共享内存尚未支持 —— 提示必须**专指**该特性。
+        # 修复前这里报的是「引用了未声明的变量」，与真实成因（特性未支持）无关，
+        # 会把用户引向「变量名拼错」。根因是 cool_shared 属性在 extern 不完整数组
+        # 写法下挂在 type 上，file-scope 检查漏判。
+        if(HACC_COOLRUNTIME_INCLUDE)
+            add_test(NAME diag_dynamic_shared
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_dynamic_shared.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}" "7")
+            # 文案断言：必须走**专指诊断**，而不是落到兜底文案。
+            # 关键词用「请改用静态长度」（只出现在专指诊断里）：
+            # 起初我断言「含『动态共享内存』」，结果兜底文案里也提了这个词，
+            # 退回旧行为时该断言照样绿 —— 断言本身没有区分力（已修正）。
+            add_test(NAME diag_dynamic_shared_hint
+                COMMAND sh -c "out=$(\"$1\" \"$2\" --emit=ptx -o /dev/null -I \"$3\" 2>&1 || true); printf '%s' \"$out\" | grep -qF '请改用静态长度' && ! printf '%s' \"$out\" | grep -qF '不可见的变量'"
+                        _ "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_dynamic_shared.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}")
+        endif()
+
         # M3.5 边界用例：非法/未覆盖构造应 fail loud（编译失败 + 诊断匹配）。
         # 用脚本捕获 stderr 并校验诊断正则（错误在 stderr，PASS_REGULAR_EXPRESSION 只匹配 stdout）。
         if(HACC_COOLRUNTIME_INCLUDE)
