@@ -705,18 +705,34 @@ llvm::Value* translate_assign(an_expr_operator_kind op, an_expr_node_ptr operand
 // 浮点二元算术（+ - * /）；取余不支持。
 llvm::Value* emit_fp_arith(an_expr_operator_kind op, llvm::Value* va, llvm::Value* vb,
                            KernelContext& kc) {
+    llvm::Value* result = nullptr;
     switch (op) {
         case eok_add:
-            return kc.builder.CreateFAdd(va, vb);
+            result = kc.builder.CreateFAdd(va, vb);
+            break;
         case eok_subtract:
-            return kc.builder.CreateFSub(va, vb);
+            result = kc.builder.CreateFSub(va, vb);
+            break;
         case eok_multiply:
-            return kc.builder.CreateFMul(va, vb);
+            result = kc.builder.CreateFMul(va, vb);
+            break;
         case eok_divide:
-            return kc.builder.CreateFDiv(va, vb);
+            result = kc.builder.CreateFDiv(va, vb);
+            break;
         default:
             fail("浮点不支持取余（M1.2.3）");
     }
+    // 允许**乘加融合**（FMA）。不带 contract 标志时 LLVM 不会把 `a*b+c` 合成 `fma`，
+    // 而一条 FMA 顶 mul+add 两条 —— GEMM 里等于白扔一半浮点吞吐。
+    // 实测（C28）：SGEMM 的 PTX 原本是 19 条 `mul.rn.f32` + 19 条 `add.rn.f32`、
+    // 一条 FMA 都没有。CUDA 默认 `-fmad=true`，这里对齐它。
+    auto* inst = llvm::dyn_cast<llvm::Instruction>(result);
+    if (inst != nullptr) {
+        llvm::FastMathFlags flags;
+        flags.setAllowContract(true);
+        inst->setFastMathFlags(flags);
+    }
+    return result;
 }
 
 // 整型二元算术（+ - * / %）；除法/取余按符号性选指令。

@@ -498,6 +498,40 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${CMAKE_CURRENT_BINARY_DIR}/optcheck")
         endif()
 
+        # C28：SGEMM 寄存器分块（每线程 TM*TN 个输出）。靠 O2 展开内层循环把 acc[]
+        # 提升到寄存器，不需要编译器新特性 —— 纯库代码手法的上限探针。
+        set(_sgreg_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_sgemm_reg_run")
+        add_test(NAME e2e_hacc_sgemm_reg_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/sgemm_reg.cu"
+                    -o "${_sgreg_exe}")
+        add_test(NAME e2e_hacc_sgemm_reg_run
+            COMMAND "${_sgreg_exe}")
+        set_tests_properties(e2e_hacc_sgemm_reg_run PROPERTIES
+            DEPENDS e2e_hacc_sgemm_reg_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "sgemmreg OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_sgreg_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_sgemm_reg.cil")
+            set(_sgreg_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_sgemm_reg.ptx")
+            add_test(NAME golden_frontend_sgemm_reg
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_sgreg_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/sgemm_reg.cu")
+            add_test(NAME golden_device_il_to_ptx_sgemm_reg
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_sgreg_ptx}" "${_sgreg_cil}")
+            set_tests_properties(golden_device_il_to_ptx_sgemm_reg PROPERTIES
+                DEPENDS golden_frontend_sgemm_reg)
+            # 形态：必须真用共享内存 + block 同步。
+            add_test(NAME golden_device_il_to_ptx_sgemm_reg_instr
+                COMMAND sh -c "grep -qF '.shared' \"$1\" && grep -qF 'bar.sync' \"$1\""
+                        _ "${_sgreg_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_sgemm_reg_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_sgemm_reg)
+        endif()
+
         # C22 / coolrt R6 的一半：设备端断言 cool_assert → PTX trap。
         # 形态断言要求 PTX 里真有 `trap`（而不是退化成空调用）。
         set(_e2e_assert_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_assert_fail_run")
