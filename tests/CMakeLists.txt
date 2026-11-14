@@ -524,12 +524,13 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 COMMAND coolicc --from-il -arch=sm_80 -o "${_wh_ptx}" "${_wh_cil}")
             set_tests_properties(golden_device_il_to_ptx_wmma_half PROPERTIES
                 DEPENDS golden_frontend_wmma_half)
-            # 形态：f16 转换 + wmma 三条真指令都必须出现。
-            # 若 shared 那条路径退化成 pure-global（数值仍可能对），这里能看出差别。
-            # 指令名照抄实测 PTX（`wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32`），
-            # 不要凭印象写成 `mma.sync...`。
+            # 形态：f16 转换 + wmma 三条真指令 + **shared 必须 32 字节对齐**。
+            # 最后一条是 C31 的重点：wmma 的 load/store 要求 32 字节对齐，
+            # 而 `__attribute__((aligned(32)))` 此前不生效（只出 `.align 8`），
+            # 之所以没出错纯粹是「各数组大小恰为 32 的倍数 + 段基址对齐」的运气。
+            # 指令名照抄实测 PTX，不要凭印象写成 `mma.sync...`。
             add_test(NAME golden_device_il_to_ptx_wmma_half_instr
-                COMMAND sh -c "grep -qF 'cvt.rn.f16.f32' \"$1\" && grep -qF 'wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32' \"$1\" && grep -qF 'wmma.load.a.sync.aligned.row.m16n16k16.f16' \"$1\" && grep -qF '.shared' \"$1\""
+                COMMAND sh -c "grep -qF 'cvt.rn.f16.f32' \"$1\" && grep -qF 'wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32' \"$1\" && grep -qF 'wmma.load.a.sync.aligned.row.m16n16k16.f16' \"$1\" && grep -qF '.shared .align 32' \"$1\""
                         _ "${_wh_ptx}")
             set_tests_properties(golden_device_il_to_ptx_wmma_half_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_wmma_half)

@@ -41,6 +41,18 @@
   *排查手法*：两版 IL 把 `@<addr>` 规范化后再 diff（直接 diff 有上万行地址噪声），
   再按 `operation.kind` 做计数差，一步定位到具体 `eok_`。
 
+### Fixed
+
+- **`__shared__` 的 `__attribute__((aligned(N)))` 不生效（C31）**：PTX 一直只出
+  `.shared .align 8`，而 wmma 的 load/store 要求 32 字节——之前没出错纯粹是
+  「各数组大小恰为 32 的倍数 + 段基址对齐」的运气。
+
+  根因：aligned 落在 **`a_variable::alignment`** 上（IL 里写着 `alignment: 32`），
+  **不是** `a_type::alignment`（那是元素的自然对齐，float 得 4、`__half` 得 2）。
+  取 `max(v->alignment, 8)` 设给 GlobalVariable 后，`.shared .align 32` 正常出现。
+
+  形态断言已加 `.shared .align 32`；反向验证：去掉 setAlignment → 红。
+
 ### Added
 
 - **FP16 矩阵乘 `__half` + wmma 全链路（C30）**：设备端 `__float2half` → shared →

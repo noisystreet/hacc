@@ -921,6 +921,32 @@
       + `wmma.load.a.sync.aligned.row.m16n16k16.f16` + `.shared` 同时出现。
       *写断言时照抄实测 PTX 指令名* —— 凭印象写成 `mma.sync...` 会漏（这次就漏了一次）。
 
+- [x] **C31 修 `__shared__` 的 `aligned(N)` 不生效**（C30 遗留的正确性问题）——
+      `make check` **296/296**（测试数不变，wmma_half 的形态断言加了一条）。
+
+      **根因**：`__attribute__((aligned(N)))` 落在 **`a_variable::alignment`** 上
+      （IL 里明确写着 `alignment: 32`），**不是** `a_type::alignment`。
+      后者是**元素的自然对齐**（float 得 4、`__half` 得 2）——
+      C30 时我用了 type 的那个，结果把 `.shared .align 8` 降到 2，比不改还糟。
+
+      **教训**：这次先 dump IL 看字段落在哪，再改代码；上一次是直接猜字段、
+      猜错了还让指标变差。**先看 IL 再动手**，成本低得多。
+
+      **修法**：`gv->setAlignment(max(v->alignment, 8))`。取 max 是因为 LLVM 对
+      shared 全局的默认就是 8，低于它的显式值设上去只会降低对齐。
+
+      **效果**：wmma_half 的四个 shared 数组从 `.align 8` 变成 **`.align 32`**，
+      终于不再依赖「数组大小恰为 32 的倍数」这个巧合。
+
+      **形态断言**加了 `grep -qF '.shared .align 32'`。反向验证：
+      把 setAlignment 去掉 → **红**；恢复 → 绿。
+
+      **又踩了一次 C27 的坑**：第一次反向验证只跑 `-R 'wmma_half_instr'` 单条，
+      **没变红** —— 因为 ctest 的 DEPENDS 不重跑上游的「生成 ptx」那一步，
+      比的是上一次遗留的 .ptx。**跑整组 `-R 'wmma_half'` 才有效。**
+      *这条已经记过一次（C27），还是又犯了 —— 凡「断言上一步产物」的测试，
+      验证时必须连同生成步骤一起跑。*
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，

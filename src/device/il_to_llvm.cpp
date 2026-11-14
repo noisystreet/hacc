@@ -2923,13 +2923,14 @@ void translate_decl(a_statement_ptr stmt, KernelContext& kc) {
                 kc.module, ty, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
                 llvm::Constant::getNullValue(ty), gname, /*InsertBefore=*/nullptr,
                 llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/3);
-            // **关于对齐（已知限制，见 TODO C30）**：这里**不动** alignment，
-            // 交给 LLVM 的默认行为（实测 `.shared .align 8`）。
-            // 试过用 `v->type->alignment`，但那是**元素的自然对齐**（__half 得 2），
-            // `__attribute__((aligned(32)))` 并没有反映到 `a_type::alignment` 上 ——
-            // 设上去反而让对齐从 8 降到 2。wmma 要求 32 字节对齐，
-            // 目前靠「shared 段基址 + 各变量大小恰为 32 的倍数」达成，
-            // 改布局就可能失配，且只表现为数值错。
+            // 对齐：EDG 把 `__attribute__((aligned(N)))` 记在 **variable 的
+            // `alignment` 字段**上（IL 里能看到 `alignment: 32`）。
+            // **不是** `type->alignment` —— 那是元素的自然对齐（float 得 4、
+            // __half 得 2），用错会把 `.shared .align 8` 降到 2（踩过）。
+            // 取 max(N, 8)：LLVM 对 shared 全局的默认就是 8，比它小的显式值
+            // 设上去只会**降低**对齐。wmma 的 load/store 要求 32 字节。
+            const uint64_t want_align = static_cast<uint64_t>(v->alignment);
+            gv->setAlignment(llvm::Align(want_align > 8 ? want_align : 8));
             kc.locals[v] = gv;
             continue;
         }
