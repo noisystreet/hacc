@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **261/261**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **264/264**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -599,6 +599,38 @@
       枚举当前真实支持的变量类别（参数 / 函数内局部变量 / 文件作用域 `__device__`·`__constant__`），
       并点明动态共享内存与普通全局变量尚未支持。
 
+      **后续（C21）**：动态共享内存已支持，本条的「请改用静态长度」专指诊断与两个
+      `diag_dynamic_shared*` 用例已随之下线；但「`cool_shared` 属性可能挂在数组
+      element_type 的 typeref 包装上」这条实测结论仍然有效，C21 直接复用了它。
+
+- [x] **C21 动态共享内存（`extern __shared__ T s[]`）** —— `make check` **264/264**
+      （261 → 264：删掉 C20 的两个诊断用例，换成 e2e + golden 共 5 个）。纯 hacc 侧，
+      coolrt 零改动（`coolLaunchKernel` 本来就有 `sharedMem` 参数）。
+
+      **实现**：file-scope 的 `extern __shared__ T s[]` 发射成 `addrspace(3)` 的**外部**
+      全局、类型 `[0 x T]`；它和静态 `__shared__` 共用同一张「变量 → 地址」表（seed 进
+      `kc.locals`），所以下标翻译一行没改。
+
+      **两处必须改的判断**：
+      1. `translate_array_to_pointer` 对不完整数组**直接返回地址** —— 首元素地址就是数组
+         起始地址；而 `map_type` 按设计会拒绝 `n == 0`（会报「不支持不完整数组类型」）。
+      2. file-scope 检查里「动态共享内存」必须**先于**「静态 `__shared__` 不许放文件作用域」
+         判断，否则这个合法写法会被当成非法。
+
+      **一个被实测推翻的直觉（重要，别照直觉下结论）**：原以为「IR 里用 `[1 x T]` 而不是
+      `[0 x T]` 会把共享内存大小锁死、导致越界静默错值」。反向验证证明**不会**：把 0 改成 1
+      之后 PTX 变成 `.b8 s_dyn[4]`，但 e2e 的 n=64 / n=128 **仍然全绿** —— 因为 `.extern`
+      本身已经表达「大小由启动参数定」，方括号只是声明文本。
+      → 用 `[0 x T]` 的理由是「让意图在 PTX 里可见」，**形态断言是这条意图的唯一防线**，
+      它不是数值防线的替代品。该订正同步写进了代码注释与 CMake 注释。
+
+      **用例**：`dynamic_shared.cu` 把同一份 kernel 用两种 `sharedMem`（n=64 / n=128）各跑
+      一次、逐元素验证逆序结果 —— 这才证明长度是**运行期**决定的，而非编译期写死。
+      **反向验证**：`[0 x T]` 注入成 `[1 x T]` → 形态断言（要求 `s_dyn[]`）变红，数值仍绿。
+
+      **未做**：`sharedMem` 传得比实际需要小属未定义行为（驱动不检查、越界不报错，与 CUDA
+      一致），不做运行期检查；`__cvta_generic_to_shared` 也未提供（R7 的另一半）。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，
@@ -607,7 +639,7 @@
       | 缺口 | hacc 侧要做 | 前置 | coolrt 对应 |
       | --- | --- | --- | --- |
       | **warp 原语**（`__shfl_*_sync` / `__ballot_sync` / `__any·all_sync` / `__syncwarp` / `__activemask`） | 新增 `try_translate_warp_call`，挂进 `kCallTranslators`；**难点是按实参类型选 intrinsic**（`i32`/`f32`/`b32` 变体），不在声明 | **✅ 9/9 已完成（C19）**：九条全部可用并真机验证（`shfl` 四种模式 + `vote` 三种 + `bar.warp.sync` + `activemask.b32`）。**S1 ✅** 真名表见下；`c` 操作数的 up/down 差异见 C19 | R4 / A.3 |
-      | **动态共享内存** `extern __shared__ T s[]` | 目前**只有静态路径**（`cool_shared` 属性 → `addrspace(3)` internal 全局；已核实 `src/` 内无 extern 分支）。需按启动参数 `sharedMem` 生成 extern 全局 + 正确对齐 | **S2 ✅ 已完成**：IL 用 `tk_array` + `incomplete: TRUE` + `number_of_elements: 0` + `sc_extern` 表达，并带 `cool_shared` 属性 —— 与静态 `__shared__`（有长度、非 extern）**可判别**，R7 可做 | R7（`coolLaunchKernel(sharedMem)` 已有） |
+      | **动态共享内存** `extern __shared__ T s[]` | ✅ **已完成（C21）**：发射 `addrspace(3)` **外部**全局、类型 `[0 x T]`；与静态路径共用「变量 → 地址」表，下标翻译零改动。`translate_array_to_pointer` 对不完整数组直接返回地址（首元素地址即数组起始） | **S2 ✅** 已解除 | R7 |
       | `__syncthreads_count` / `_and` / `_or` | ✅ **已完成**：`bar.red.*` 一条指令。**两个坑**：① LLVM 19 无 `llvm.nvvm.bar.red.*` intrinsic（生成未定义 call）→ 改用 `llvm::InlineAsm`（全仓唯一一处）；② `bar.red` 是**三个**操作数 `d, a, c`（中间是参与线程数，`0` = 取块大小），少一个只在 ptxas 阶段报 `Arguments mismatch`。用例 `sync_red.cu` | 无 | R7 |
       | `__ldg` **向量重载**（`float4` / `int4` / `uint4`） | ✅ **已完成**：hacc 侧**零改动**（load 宽度由 `expr->type` 决定），只加声明 + 用例。golden 追加 `ld.global.nc.v4` | 无 | A.4 |
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |

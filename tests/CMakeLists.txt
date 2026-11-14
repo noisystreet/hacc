@@ -405,25 +405,44 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${HACC_COOLRUNTIME_INCLUDE}" "6")
         endif()
 
-        # C16 诊断质量：动态共享内存尚未支持 —— 提示必须**专指**该特性。
-        # 修复前这里报的是「引用了未声明的变量」，与真实成因（特性未支持）无关，
-        # 会把用户引向「变量名拼错」。根因是 cool_shared 属性在 extern 不完整数组
-        # 写法下挂在 type 上，file-scope 检查漏判。
+        # C16 / coolrt R7：动态共享内存（extern __shared__）—— 已支持，做正向 e2e + 形态断言。
+        # 形态判据要「长度未知」：PTX 应为 `.extern .shared ... s_dyn[]`。
+        # **实测订正**：把它写成 `s_dyn[4]` 并不会导致运行时错值（`.extern` 已表达大小由
+        # 启动参数定，方括号只是声明文本；反向验证时 e2e 仍全绿），所以这条形态断言守的是
+        # 「意图在 PTX 里可见」，不是「否则会算错」。别把它当成数值防线的替代品。
+        set(_e2e_dyn_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_dynamic_shared_run")
+        add_test(NAME e2e_hacc_dynamic_shared_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/dynamic_shared.cu"
+                    -o "${_e2e_dyn_exe}")
+        add_test(NAME e2e_hacc_dynamic_shared_run
+            COMMAND "${_e2e_dyn_exe}")
+        set_tests_properties(e2e_hacc_dynamic_shared_run PROPERTIES
+            DEPENDS e2e_hacc_dynamic_shared_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "dynShared OK")
+
         if(HACC_COOLRUNTIME_INCLUDE)
-            add_test(NAME diag_dynamic_shared
-                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
-                        "$<TARGET_FILE:hacc>"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_dynamic_shared.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}" "7")
-            # 文案断言：必须走**专指诊断**，而不是落到兜底文案。
-            # 关键词用「请改用静态长度」（只出现在专指诊断里）：
-            # 起初我断言「含『动态共享内存』」，结果兜底文案里也提了这个词，
-            # 退回旧行为时该断言照样绿 —— 断言本身没有区分力（已修正）。
-            add_test(NAME diag_dynamic_shared_hint
-                COMMAND sh -c "out=$(\"$1\" \"$2\" --emit=ptx -o /dev/null -I \"$3\" 2>&1 || true); printf '%s' \"$out\" | grep -qF '请改用静态长度' && ! printf '%s' \"$out\" | grep -qF '不可见的变量'"
-                        _ "$<TARGET_FILE:hacc>"
-                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_dynamic_shared.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}")
+            set(_dyn_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_dynamic_shared.cil")
+            set(_dyn_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_dynamic_shared.ptx")
+            add_test(NAME golden_frontend_dynamic_shared
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_dyn_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/dynamic_shared.cu")
+            add_test(NAME golden_device_il_to_ptx_dynamic_shared
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_dyn_ptx}" "${_dyn_cil}")
+            set_tests_properties(golden_device_il_to_ptx_dynamic_shared PROPERTIES
+                DEPENDS golden_frontend_dynamic_shared)
+            # 四条必须同时满足（&& 而非「任一命中」）：
+            #   1. 有 `.extern .shared`（外部共享内存，不是 internal 静态块）；
+            #   2. 名字是 `s_dyn[]` —— **长度未知**，不能是 `s_dyn[N]`；
+            #   3/4. 真有 ld.shared / st.shared（证明确实走共享内存）。
+            add_test(NAME golden_device_il_to_ptx_dynamic_shared_instr
+                COMMAND sh -c "grep -qF '.extern .shared' \"$1\" && grep -qF 's_dyn[]' \"$1\" && grep -qF 'st.shared' \"$1\" && grep -qF 'ld.shared' \"$1\""
+                        _ "${_dyn_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_dynamic_shared_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_dynamic_shared)
         endif()
 
         # M3.5 边界用例：非法/未覆盖构造应 fail loud（编译失败 + 诊断匹配）。

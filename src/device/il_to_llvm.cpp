@@ -1187,6 +1187,13 @@ llvm::Value* translate_array_to_pointer(an_expr_node_ptr expr, KernelContext& kc
     if (arr_ty->kind != tk_array) {
         fail("数组→指针退化的操作数既不是数组也不是指针");
     }
+    // 不完整数组（`extern __shared__ T s[]`，长度未知）：**首元素地址就是数组起始地址**，
+    // 直接返回即可。这里不能走 map_type —— 它按设计会拒绝 n == 0 的数组类型
+    // （「不支持不完整数组类型」），而动态共享内存恰恰必须用长度 0 表示（见
+    // emit_dynamic_shared_global 的 spike 结论）。
+    if (arr_ty->variant.array.variant.number_of_elements == 0) {
+        return arr_addr;
+    }
     // 数组退化：GEP 源类型须为数组类型（[N x T]），索引 [0, 0] 取首元素地址。
     // 若误用元素类型作源类型，会产出非法 IR（不透明指针下索引类型不匹配）。
     llvm::Type* arr_llvm_ty = map_type(arr_ty, kc.ctx);
@@ -3206,13 +3213,19 @@ void apply_param_noalias(llvm::Function* fn, a_type_ptr fn_type, const a_source_
 void seed_file_scope_globals(
     KernelContext& kc,
     const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& constant_globals,
-    const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& device_globals) {
+    const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& device_globals,
+    const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& dynamic_shared_globals) {
     kc.constant_globals = &constant_globals;
     kc.device_globals = &device_globals;
     for (const auto& kv : constant_globals) {
         kc.locals[kv.first] = kv.second;
     }
     for (const auto& kv : device_globals) {
+        kc.locals[kv.first] = kv.second;
+    }
+    // 动态共享内存的全局同样并进 locals：下游（variable_address / 下标 GEP）不区分来源，
+    // 拿到的都是「某块内存的起始地址」，地址空间已经编码在指针类型里。
+    for (const auto& kv : dynamic_shared_globals) {
         kc.locals[kv.first] = kv.second;
     }
 }
@@ -3256,12 +3269,13 @@ void define_routine_body(
     a_routine_ptr r, llvm::Function* fn, llvm::Module& module,
     const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& constant_globals,
     const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& device_globals,
+    const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& dynamic_shared_globals,
     const std::unordered_map<a_routine_ptr, llvm::Function*>& device_functions) {
     llvm::LLVMContext& ctx = module.getContext();
     llvm::BasicBlock* entry = llvm::BasicBlock::Create(ctx, "entry", fn);
     KernelContext kc(ctx, module);
     kc.device_functions = &device_functions;
-    seed_file_scope_globals(kc, constant_globals, device_globals);
+    seed_file_scope_globals(kc, constant_globals, device_globals, dynamic_shared_globals);
     kc.builder.SetInsertPoint(entry);
 
     // 函数体 scope（经 function_def_number 定位）。
@@ -3436,6 +3450,7 @@ void emit_all_routines(
     a_scope_ptr file_scope, llvm::Module& module,
     const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& constant_globals,
     const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& device_globals,
+    const std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>& dynamic_shared_globals,
     unsigned* kernel_count) {
     const std::unordered_map<a_routine_ptr, llvm::Function*> device_functions =
         declare_device_functions(file_scope, module);
@@ -3451,7 +3466,7 @@ void emit_all_routines(
             continue;
         }
         define_routine_body(r, it->second, module, constant_globals, device_globals,
-                            device_functions);
+                            dynamic_shared_globals, device_functions);
     }
     for (a_routine_ptr r = file_scope->routines; r != nullptr; r = r->next) {
         if (!has_attribute(r->source_corresp.attributes, kKernelAttributeName)) {
@@ -3464,7 +3479,8 @@ void emit_all_routines(
             continue;
         }
         llvm::Function* fn = declare_routine(r, module, /*is_kernel=*/true);
-        define_routine_body(r, fn, module, constant_globals, device_globals, device_functions);
+        define_routine_body(r, fn, module, constant_globals, device_globals, dynamic_shared_globals,
+                            device_functions);
         ++(*kernel_count);
     }
     warn_uninstantiated_templates(file_scope);
@@ -3552,26 +3568,60 @@ bool is_dynamic_shared_var(a_variable_ptr v) {
            v->type->variant.array.variant.number_of_elements == 0;
 }
 
-// 文件作用域变量：__shared__ 报错（CUDA 不允许）；__constant__ / __device__ 发射全局。
-// 结果填入两张表，供内核翻译解析变量引用。
+// 动态共享内存（`extern __shared__ T s[]`）→ addrspace(3) 的**外部**全局，元素个数 0。
+//
+// **用 `[0 x T]` 表示「长度未知」**（spike 材料在 build/spike_dynshared/）：
+//   [0 x i32] → `.extern .shared .align 4 .b8 s[];`   ← 长度未知，意图清晰
+//   [1 x i32] → `.extern .shared .align 4 .b8 s[4];`  ← 声明里写死了 4 字节
+//
+// 关于 `[1 x T]` 的**实测订正**（别照直觉下结论）：它**不会**导致运行时错值 ——
+// `.extern` 本身已表达「大小由外部（启动参数）定义」，方括号只是声明文本。
+// 反向验证时把 0 改成 1，e2e 的 n=64 / n=128 仍然全绿，**只有形态断言变红**。
+// 所以这里用 0 的理由是「让意图在 PTX 里可见」，而非「否则会算错」；
+// 形态断言（要求 `s_dyn[]`）是这条意图的唯一防线。
+// 实际字节数由启动参数 sharedMem 决定（coolLaunchKernel 的第 4 个实参）。
+//
+// 与内核内**静态** `__shared__` 的区别有两点：linkage 是 External（静态的是 Internal），
+// 以及类型长度为 0。名字用原名（文件作用域符号，CUDA 里整个 TU 内唯一）。
+llvm::GlobalVariable* emit_dynamic_shared_global(a_variable_ptr v, llvm::Module& module,
+                                                 llvm::LLVMContext& ctx) {
+    if (v->type == nullptr || v->type->kind != tk_array) {
+        fail("内部错误：动态共享内存变量的类型不是数组", v->source_corresp.decl_position);
+    }
+    const char* name = v->source_corresp.name;
+    if (name == nullptr) {
+        fail("动态共享内存变量缺少名字");
+    }
+    llvm::Type* elem = map_type(v->type->variant.array.element_type, ctx);
+    llvm::ArrayType* zero_len = llvm::ArrayType::get(elem, /*NumElements=*/0);
+    return new llvm::GlobalVariable(module, zero_len, /*isConstant=*/false,
+                                    llvm::GlobalValue::ExternalLinkage, /*Initializer=*/nullptr,
+                                    name, /*InsertBefore=*/nullptr,
+                                    llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/3);
+}
+
+// 文件作用域变量：动态 __shared__ / __constant__ / __device__ 发射全局；
+// 静态 __shared__ 报错（CUDA 不允许）。结果填入三张表，供内核翻译解析变量引用。
 void emit_file_scope_globals(
     a_scope_ptr file_scope, llvm::Module& module, llvm::LLVMContext& ctx,
     std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* constant_globals,
-    std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* device_globals) {
+    std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* device_globals,
+    std::unordered_map<a_variable_ptr, llvm::GlobalVariable*>* dynamic_shared_globals) {
     for (a_variable_ptr v = file_scope->variables; v != nullptr; v = v->next) {
-        // 动态共享内存单独给诊断：它是**合法的 CUDA 写法、只是 hacc 尚未支持**，
-        // 与「__shared__ 不能放文件作用域」是两件不同的事，不能混为一条提示。
+        // 动态共享内存是**合法的 CUDA 写法**：extern __shared__ 本就声明在文件作用域，
+        // 指向「启动时按 sharedMem 分配的那块」。它的 cool_shared 属性可能挂在数组
+        // element_type 的 typeref 包装上（见 type_has_shared_attribute），故要先判它。
         if (is_dynamic_shared_var(v)) {
-            fail(
-                "动态共享内存（extern __shared__ T s[]）尚未支持：目前只处理编译期定长的 "
-                "__shared__ 数组。请改用静态长度（__shared__ T s[N]）；落地计划见 "
-                "docs/TODO.md C16 与 coolrt 的 R7",
-                v->source_corresp.decl_position);
+            (*dynamic_shared_globals)[v] = emit_dynamic_shared_global(v, module, ctx);
+            continue;
         }
         an_attribute_ptr attrs = v->source_corresp.attributes;
+        // 走到这里的 file-scope __shared__ 是**静态**写法（有长度），CUDA 不允许。
         if (has_shared_attribute(v)) {
-            fail("__shared__ 变量不能声明在文件作用域（仅允许内核内）",
-                 v->source_corresp.decl_position);
+            fail(
+                "__shared__ 变量不能声明在文件作用域（仅允许内核内；"
+                "文件作用域的 extern __shared__ 不完整数组是允许的）",
+                v->source_corresp.decl_position);
         }
         if (has_attribute(attrs, kCoolConstantAttributeName)) {
             (*constant_globals)[v] = emit_constant_global(v, module, ctx);
@@ -3603,11 +3653,15 @@ static bool build_ir_from_il(const std::string& cil_path, std::string* ir_out,
 
     unsigned kernel_count = 0;
     try {
-        // 文件作用域变量：__shared__ 报错；__constant__ / __device__ 发射全局。
+        // 文件作用域变量：动态 __shared__ / __constant__ / __device__ 发射全局；
+        // 静态 __shared__ 报错（CUDA 不允许它出现在文件作用域）。
         std::unordered_map<a_variable_ptr, llvm::GlobalVariable*> constant_globals;
         std::unordered_map<a_variable_ptr, llvm::GlobalVariable*> device_globals;
-        emit_file_scope_globals(file_scope, module, ctx, &constant_globals, &device_globals);
-        emit_all_routines(file_scope, module, constant_globals, device_globals, &kernel_count);
+        std::unordered_map<a_variable_ptr, llvm::GlobalVariable*> dynamic_shared_globals;
+        emit_file_scope_globals(file_scope, module, ctx, &constant_globals, &device_globals,
+                                &dynamic_shared_globals);
+        emit_all_routines(file_scope, module, constant_globals, device_globals,
+                          dynamic_shared_globals, &kernel_count);
     } catch (const TranslateError& e) {
         std::fclose(il_file);
         if (err_out != nullptr) {
