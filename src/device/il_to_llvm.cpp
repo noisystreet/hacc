@@ -2927,10 +2927,17 @@ void translate_decl(a_statement_ptr stmt, KernelContext& kc) {
             // `alignment` 字段**上（IL 里能看到 `alignment: 32`）。
             // **不是** `type->alignment` —— 那是元素的自然对齐（float 得 4、
             // __half 得 2），用错会把 `.shared .align 8` 降到 2（踩过）。
-            // 取 max(N, 8)：LLVM 对 shared 全局的默认就是 8，比它小的显式值
-            // 设上去只会**降低**对齐。wmma 的 load/store 要求 32 字节。
+            // **只在 N > 默认值时**才显式设，否则**一个字都别动**。
+            // LLVM 对 shared 全局的默认对齐是 **4**（不是 8——这里曾写"默认 8"，
+            // 于是把 4 抬成了 8，见 L7）。抬成 8 看着无害（2048 字节的数组
+            // 起点没变、bank 布局也没变），却让 LLVM 生成了**更慢**的指令序列：
+            // sgemm 1024^3 从 3118 GFLOPS 掉到 2578（-17%），而数值全对，
+            // 只有逐条比 PTX 才看得出来。wmma 的 load/store 要求 32 字节，
+            // 那种情况 N=32 > 4，下面照样生效。
             const uint64_t want_align = static_cast<uint64_t>(v->alignment);
-            gv->setAlignment(llvm::Align(want_align > 8 ? want_align : 8));
+            if (want_align > 4) {
+                gv->setAlignment(llvm::Align(want_align));
+            }
             kc.locals[v] = gv;
             continue;
         }

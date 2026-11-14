@@ -637,6 +637,18 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_sgreg_ptx}")
             set_tests_properties(golden_device_il_to_ptx_sgemm_reg_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_sgemm_reg)
+            # 形态：**shared 的默认对齐必须留在 4，不能抬到 8**（L7）。
+            # 这条断言来自一次「数值全对、性能掉 17%」的回归：C31 把
+            # `max(N, 8)` 当成安全上界写进代码，而 LLVM 对 shared 全局的
+            # 默认对齐是 **4**。抬到 8 之后 LLVM 生成了更慢的指令序列
+            # （sgemm 1024^3：3118 → 2578 GFLOPS），而全部数值断言一条没红。
+            # 与 wmma 用例的 `.shared .align 32`（C31 的真需求）互为边界：
+            # 只有 N > 4 才该显式设。
+            add_test(NAME golden_device_il_to_ptx_sgemm_reg_shared_align
+                COMMAND sh -c "grep -qF '.shared .align 4' \"$1\" && ! grep -qF '.shared .align 8' \"$1\""
+                        _ "${_sgreg_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_sgemm_reg_shared_align PROPERTIES
+                DEPENDS golden_device_il_to_ptx_sgemm_reg)
         endif()
 
         # --emit=module：给「纯 kernel 库」生成含 PTX 数组的自包含 .cpp（C34）。

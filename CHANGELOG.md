@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **shared 变量的默认对齐不再被抬到 8（L7）**。C31 为了让 `aligned(32)` 生效，
+  写了 `setAlignment(max(v->alignment, 8))`，依据是当时文档里的一句
+  「LLVM 对 shared 全局的默认就是 8」——**实际默认是 4**。于是裸
+  `__shared__ float` 数组被从 4 抬到 8，LLVM 生成了更慢的指令序列：
+  sgemm 1024³ 从 **3226 掉到 2578 GFLOPS（-17%）**，而数值完全正确，
+  所有数值断言一条没红。
+
+  现在改成「只有 `alignment > 4` 才显式设」，wmma 的 `aligned(32)` 不受影响，
+  性能回到 **3225 GFLOPS**。
+
+  新增形态断言 `golden_device_il_to_ptx_sgemm_reg_shared_align`：
+  `.shared .align 4` 必须命中且 `.shared .align 8` 必须不命中 ——
+  这种「数值对、性能错」的回归只有形态断言拦得住。
+
 ### Changed
 
 - **诊断文案：说出具体是哪个运算符（C25）**。此前未收录的运算符一律报
