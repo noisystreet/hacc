@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **254/254**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **259/259**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -530,6 +530,38 @@
       `p->f` 箭头 + `s.f += 1`）。后者**只做数值断言**，理由写在文件头：
       该功能的失效模式是算错偏移，PTX 形态上看不出来（上面反向验证 ① 已证实）。
 
+- [x] **C19 warp 原语第一批（`__shfl_down_sync` / `__ballot_sync`）** ——
+      `make check` **259/259**（254 → 259，+5 个 test）。coolrt 声明 + hacc 映射 + e2e/golden
+      三件套同轮完成。
+
+      **范围**：只做 2/9 条，目的是先把「按实参类型选 intrinsic」这条路验通
+      （S1 的结论说真正工作量在这一层，不在声明）。声明按 `i32` / `f32` 两档重载，
+      `double` / `long long` **不声明**（LLVM 19 没有 64 位 shfl intrinsic，CUDA 是拆
+      两个 b32；不声明则 C 层直接「找不到重载」，不会静默错值）。
+
+      **本轮唯一的实质坑（必记）：PTX `shfl.sync.down.b32` 的第 4 个操作数是段掩码 31，
+      不是「宽度 32」。** 传 32 时该位域溢出、段退化成一个 lane，于是**每个 lane 都拿回
+      自己的值** —— 表现为 `sum = v × 2^5`（v=1 的 lane0 得到 32，v=27 的 lane 得到 864），
+      而 **PTX 形态完全正常**、`golden_device_il_to_ptx_warp_shfl` 照常绿。
+      这类「形态对、数值错」正是双档断言里**数值档**存在的理由。
+
+      **第二个坑：测试期望不能想当然。** 第一版按「Σ_{k=lane..31}」算逐 lane 期望，
+      实测 lane1 期望 527 / 实际 320 —— **实现是对的、期望是错的**：`.down` 归约树里
+      只有 lane0 累到完整和，其它 lane 得到的是「按 delta 位模式可达」的子集。
+      最终做法是 host 侧**模拟同一棵归约树**（`simulate_down()`）来生成逐 lane 期望，
+      只把 `lane0 == 528` 作为可手算的硬断言（也就是 plan 的验收口径）。
+
+      **第三个坑（CMake 层）**：形态断言的 `grep -q 'a\\.b\\.c'` 在 CMake 字符串里
+      反斜杠层数极易数错，多一层就变成「匹配字面反斜杠」而**静默失配**。
+      改用 `grep -qF`（固定字符串）后不再需要转义。
+
+      **反向验证**：把 `shfl.sync.down` 注入成 `.up` → e2e 数值与形态断言**双双变红**
+      （`e2e_hacc_warp_shfl_run` + `..._instr`），回滚后全绿。
+
+      **遗留**：其余 7 条（`idx` / `up` / `xor` 的 `__shfl_*_sync`、`__any/_all_sync`、
+      `__syncwarp`、`__activemask`）按同一套 `emit_*` 补齐即可；`width` 参数（把 warp
+      切成子段）未支持，声明只收 3 个实参，传第 4 个会编不过。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，
@@ -537,7 +569,7 @@
 
       | 缺口 | hacc 侧要做 | 前置 | coolrt 对应 |
       | --- | --- | --- | --- |
-      | **warp 原语**（`__shfl_*_sync` / `__ballot_sync` / `__any·all_sync` / `__syncwarp` / `__activemask`） | 新增 `try_translate_warp_call`，挂进 `kCallTranslators`；**难点是按实参类型选 intrinsic**（`i32`/`f32`/`b32` 变体），不在声明 | **S1 ✅ 已完成**：真名 `llvm.nvvm.shfl.sync.{idx,up,down,bfly}.{i32,f32}`，4 参数且 `mask` 是**显式操作数**（3 参数版直接报错）；**i64/f64 无 intrinsic**（须拆两个 b32） | R4 / A.3 |
+      | **warp 原语**（`__shfl_*_sync` / `__ballot_sync` / `__any·all_sync` / `__syncwarp` / `__activemask`） | 新增 `try_translate_warp_call`，挂进 `kCallTranslators`；**难点是按实参类型选 intrinsic**（`i32`/`f32`/`b32` 变体），不在声明 | **✅ 2/9 已完成（C19）**：`__shfl_down_sync`（`i32`/`f32` 两档）+ `__ballot_sync` 已可用且真机验证；其余 7 条照同一套 `emit_*` 补齐。**S1 ✅** 真名表见下 | R4 / A.3 |
       | **动态共享内存** `extern __shared__ T s[]` | 目前**只有静态路径**（`cool_shared` 属性 → `addrspace(3)` internal 全局；已核实 `src/` 内无 extern 分支）。需按启动参数 `sharedMem` 生成 extern 全局 + 正确对齐 | **S2 ✅ 已完成**：IL 用 `tk_array` + `incomplete: TRUE` + `number_of_elements: 0` + `sc_extern` 表达，并带 `cool_shared` 属性 —— 与静态 `__shared__`（有长度、非 extern）**可判别**，R7 可做 | R7（`coolLaunchKernel(sharedMem)` 已有） |
       | `__syncthreads_count` / `_and` / `_or` | ✅ **已完成**：`bar.red.*` 一条指令。**两个坑**：① LLVM 19 无 `llvm.nvvm.bar.red.*` intrinsic（生成未定义 call）→ 改用 `llvm::InlineAsm`（全仓唯一一处）；② `bar.red` 是**三个**操作数 `d, a, c`（中间是参与线程数，`0` = 取块大小），少一个只在 ptxas 阶段报 `Arguments mismatch`。用例 `sync_red.cu` | 无 | R7 |
       | `__ldg` **向量重载**（`float4` / `int4` / `uint4`） | ✅ **已完成**：hacc 侧**零改动**（load 宽度由 `expr->type` 决定），只加声明 + 用例。golden 追加 `ld.global.nc.v4` | 无 | A.4 |

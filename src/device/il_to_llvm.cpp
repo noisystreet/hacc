@@ -1758,6 +1758,148 @@ llvm::Value* try_translate_ldg_call(an_expr_node_ptr expr, KernelContext& kc) {
 }
 
 // ---------------------------------------------------------------------------
+// warp 原语（P6 R4 第一批）：__shfl_down_sync / __ballot_sync
+// ---------------------------------------------------------------------------
+// 先只做两条，把「按实参类型选 intrinsic」这条路验通；其余按同一套映射补齐。
+//
+// S1 spike 给出的真名（材料在 hacc/build/spike_warp/，结论见 docs/TODO.md C16）：
+//   llvm.nvvm.shfl.sync.down.{i32,f32} → shfl.sync.down.b32（f32 也走 b32）
+//   llvm.nvvm.vote.ballot.sync         → vote.sync.ballot.b32
+//
+// **两个已经踩过的坑，别重犯**：
+//   1. `vote.*` / `activemask` 的 intrinsic 名**不带 `.b32` 后缀**。写成
+//      `vote.ballot.sync.b32` 时 llc 不报错，而是当成普通外部函数生成
+//      `.extern .func` + `call.uni` —— 判形态只能看 PTX 里有没有 `.extern .func`，
+//      光 grep 到 `vote` 字样会把函数名当指令（spike 第一版就是这么误判全绿的）。
+//   2. `mask` 是**显式操作数**；按老式 3 参数签名声明会被 llc 直接拒。
+//
+// width 固定 32（不支持把 warp 切成子段）；i64/f64 无 intrinsic，故不提供重载。
+enum class WarpBuiltinOp {
+    ShflDown,  // T __shfl_down_sync(unsigned mask, T var, unsigned delta)
+    Ballot,    // unsigned int __ballot_sync(unsigned mask, int predicate)
+};
+
+struct WarpBuiltinMapping {
+    const char* name;
+    WarpBuiltinOp op;
+    unsigned arity;
+};
+
+constexpr WarpBuiltinMapping kWarpBuiltins[] = {
+    {"__shfl_down_sync", WarpBuiltinOp::ShflDown, 3},
+    {"__ballot_sync", WarpBuiltinOp::Ballot, 2},
+};
+
+const WarpBuiltinMapping* find_warp_builtin(const char* name) {
+    for (const WarpBuiltinMapping& m : kWarpBuiltins) {
+        if (std::strcmp(name, m.name) == 0) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+// 归一到 i32（mask / delta 用）：窄的零扩展、宽的截断。
+llvm::Value* to_i32(llvm::Value* v, KernelContext& kc) {
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::Type* t = v->getType();
+    if (t == i32 || !t->isIntegerTy()) {
+        return v;
+    }
+    if (t->getIntegerBitWidth() < 32) {
+        return kc.builder.CreateZExt(v, i32);
+    }
+    return kc.builder.CreateTrunc(v, i32);
+}
+
+// 整型 → i1 谓词（`!= 0`）。返回 nullptr 表示类型不接受（由调用方报错）。
+llvm::Value* to_predicate(llvm::Value* v, KernelContext& kc) {
+    llvm::Type* t = v->getType();
+    if (t->isIntegerTy(1)) {
+        return v;
+    }
+    if (!t->isIntegerTy()) {
+        return nullptr;
+    }
+    return kc.builder.CreateICmpNE(v, llvm::ConstantInt::get(t, 0));
+}
+
+llvm::Value* emit_shfl_down(const std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
+                            KernelContext& kc) {
+    llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::Value* var = args[1];
+    llvm::Type* var_ty = var->getType();
+
+    // 只有 i32 / f32 两档 —— 与 NVVM intrinsic 的重载集合一致。
+    const char* suffix = nullptr;
+    if (var_ty->isIntegerTy(32)) {
+        suffix = "i32";
+    } else if (var_ty->isFloatTy()) {
+        suffix = "f32";
+    } else {
+        fail(
+            "__shfl_down_sync 只支持 int / unsigned int / float：LLVM 19 对 64 位类型没有 "
+            "shfl intrinsic（CUDA 的实现是拆成两个 b32，hacc 未实现）",
+            expr->position);
+    }
+
+    const std::string name = std::string("llvm.nvvm.shfl.sync.down.") + suffix;
+    llvm::Function* fn =
+        get_or_declare_intrinsic(module, name.c_str(), var_ty, {i32, var_ty, i32, i32});
+    // 第 4 个操作数是 PTX 的 `c`（**段掩码**，全 warp = 31），不是「宽度 32」：
+    // 传 32 时该位域溢出，段退化成一个 lane，于是每个 lane 都拿回自己的值 ——
+    // 数值上表现为 `sum = v * 2^5`，而 PTX 形态完全正常（实测踩过）。
+    return kc.builder.CreateCall(
+        fn, {to_i32(args[0], kc), var, to_i32(args[2], kc), llvm::ConstantInt::get(i32, 31)});
+}
+
+llvm::Value* emit_ballot(const std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
+                         KernelContext& kc) {
+    llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::Type* i1 = llvm::Type::getInt1Ty(kc.ctx);
+
+    llvm::Value* pred = to_predicate(args[1], kc);
+    if (pred == nullptr) {
+        fail("__ballot_sync 的第二个实参必须是整型谓词", expr->position);
+    }
+    llvm::Function* fn =
+        get_or_declare_intrinsic(module, "llvm.nvvm.vote.ballot.sync", i32, {i32, i1});
+    return kc.builder.CreateCall(fn, {to_i32(args[0], kc), pred});
+}
+
+llvm::Value* try_translate_warp_call(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr callee = expr->variant.operation.operands;
+    if (callee == nullptr || callee->kind != enk_routine) {
+        return nullptr;
+    }
+    a_routine_ptr r = callee->variant.routine.ptr;
+    const char* name = (r != nullptr) ? r->source_corresp.name : nullptr;
+    if (name == nullptr) {
+        return nullptr;
+    }
+    const WarpBuiltinMapping* mapping = find_warp_builtin(name);
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+
+    std::vector<llvm::Value*> args = translate_builtin_args(callee, kc);
+    if (args.size() != mapping->arity) {
+        fail(std::string(name) + " 需要 " + std::to_string(mapping->arity) + " 个实参（实际 " +
+                 std::to_string(args.size()) + " 个）",
+             expr->position);
+    }
+    switch (mapping->op) {
+        case WarpBuiltinOp::ShflDown:
+            return emit_shfl_down(args, expr, kc);
+        case WarpBuiltinOp::Ballot:
+            return emit_ballot(args, expr, kc);
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // 块级归约栅栏（P6 R7）：__syncthreads_count / __syncthreads_and / __syncthreads_or
 // ---------------------------------------------------------------------------
 // 一条 PTX 指令完成「栅栏 + 块内归约」，比「写 shared + __syncthreads + 树形归约 +
@@ -2318,7 +2460,7 @@ using CallTranslator = llvm::Value* (*)(an_expr_node_ptr expr, KernelContext& kc
 constexpr CallTranslator kCallTranslators[] = {
     try_translate_atomic_call, try_translate_wmma_call,     try_translate_math_call,
     try_translate_int_call,    try_translate_sync_red_call, try_translate_builtin_call,
-    try_translate_ldg_call,    try_translate_device_call,
+    try_translate_ldg_call,    try_translate_warp_call,     try_translate_device_call,
 };
 
 llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
@@ -2330,7 +2472,8 @@ llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, Kernel
     fail(
         "不支持的函数调用（仅覆盖内建 __syncthreads/__threadfence*/atomic*/"
         "数学内建（sqrtf/fabsf/__fmaf_rn 等）/整数内建（__popc/__clz/__ffs/"
-        "__brev/clock/clock64）/__ldg/cool_wmma_* 与同模块的 __device__ 函数）");
+        "__brev/clock/clock64）/__ldg/warp 原语（__shfl_down_sync/__ballot_sync）/"
+        "cool_wmma_* 与同模块的 __device__ 函数）");
 }
 
 llvm::Value* op_array_to_pointer(an_expr_operator_kind /*op*/, an_expr_node_ptr expr,

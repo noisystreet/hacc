@@ -840,6 +840,45 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 DEPENDS golden_device_il_to_ptx_sync_red)
         endif()
 
+        # --- warp 原语（P6 R4 第一批）：__shfl_down_sync / __ballot_sync ---
+        # 形态断言的判据不只是「出现了 shfl/vote 字样」：S1 spike 实测过，intrinsic
+        # 名字写错（如 vote.ballot.sync.b32）时 llc **不报错**，而是当成普通外部函数
+        # 生成 `.extern .func` + `call.uni`。只 grep 字样会把函数名当指令（第一版探针
+        # 就这么误判成全绿），所以这里额外要求 PTX 里**没有** `.extern .func`。
+        set(_e2e_warp_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_warp_shfl_run")
+        add_test(NAME e2e_hacc_warp_shfl_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/warp_shfl.cu"
+                    -o "${_e2e_warp_exe}")
+        add_test(NAME e2e_hacc_warp_shfl_run
+            COMMAND "${_e2e_warp_exe}")
+        set_tests_properties(e2e_hacc_warp_shfl_run PROPERTIES
+            DEPENDS e2e_hacc_warp_shfl_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "warpShfl OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_warp_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_warp_shfl.cil")
+            set(_warp_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_warp_shfl.ptx")
+            add_test(NAME golden_frontend_warp_shfl
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_warp_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/warp_shfl.cu")
+            add_test(NAME golden_device_il_to_ptx_warp_shfl
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_warp_ptx}" "${_warp_cil}")
+            set_tests_properties(golden_device_il_to_ptx_warp_shfl PROPERTIES
+                DEPENDS golden_frontend_warp_shfl)
+            # 三种条件必须**同时**满足（&& 而非「任一命中」）。
+            # 用 grep -F（固定字符串）：正则模式下 CMake 的转义层数很难数对，
+            # 多一层反斜杠就变成「匹配字面反斜杠」而静默失配。
+            add_test(NAME golden_device_il_to_ptx_warp_shfl_instr
+                COMMAND sh -c "grep -qF 'shfl.sync.down.b32' \"$1\" && grep -qF 'vote.sync.ballot.b32' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                        _ "${_warp_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_warp_shfl_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_warp_shfl)
+        endif()
+
         # S2 T3 负向：需要 libdevice 的精确数学函数必须明确报错，不得静默降级为 .approx。
         # 退出码与消息分开验证（WILL_FAIL 与 PASS_REGULAR_EXPRESSION 会互相翻转）。
         set(_math_unsup "${CMAKE_CURRENT_SOURCE_DIR}/golden/negative/unsupported_math.cu")
