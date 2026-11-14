@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **264/264**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **269/269**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -631,6 +631,37 @@
       **未做**：`sharedMem` 传得比实际需要小属未定义行为（驱动不检查、越界不报错，与 CUDA
       一致），不做运行期检查；`__cvta_generic_to_shared` 也未提供（R7 的另一半）。
 
+- [x] **C22 设备端断言落地 + `printf` 可行性否决** —— `make check` **269/269**（264 → 269，+5）。
+      跨仓：coolrt 加声明，hacc 加映射。
+
+      **先说 printf：在现有架构下做不了，建议记入 Non-Goal。**
+      「printf 是个外部符号」这件事在 GPU 上不成立。实测（材料在 `build/spike_printf/`）：
+      - LLVM 19 的 NVVM intrinsic 表里**没有** printf / vprintf / assert；
+      - 它们在 PTX 里只是 `.extern .func` + `call.uni`（不报错、也不特判）；
+      - 用 Driver API 直接加载这种 PTX：`cuModuleLoadData` **成功**、kernel **确实执行**
+        （用标记值 777 验证过，排除「没跑」）、sync 无错，但 **vprintf 返回 0 且 stdout
+        无任何输出** —— 即它是**静默空桩**（CUDA 的 printf 依赖 device runtime，
+        驱动 JIT 只给符号占位）；
+      - 先 `cuCtxSetLimit(PRINTF_FIFO_SIZE, 1MB)`（配置成功、读回 1048576）再调用，
+        **仍然无输出** → 不是 FIFO 没开。
+      → 要支持 printf 只能**自研输出通道**（设备写环形缓冲 + host 读回并格式化），
+      等于重造一套运行时，与本项目「不做 nvcc 复刻」的定位不符。
+
+      **assert 可做，改走 PTX `trap`**：`cool_assert(expr)` 失败即 `trap; exit;`，
+      host 侧 `coolDeviceSynchronize` 返回 **719**（`CUDA_ERROR_LAUNCH_FAILURE`，正是
+      coolrt P6 R2 补的 `coolErrorLaunchFailure`）。代价是**拿不到断言消息文本**，
+      但保证「失败即报错、不静默错值」——这正是本项目最看重的那条线。
+
+      **两个实现细节**：
+      1. 宏**不能用三目运算符**：`((expr) ? (void)0 : f())` 会撞 hacc 子集的
+         「不支持的运算符」，改用 `do { if (!(expr)) { __cool_assert_fail(); } } while (0)`。
+      2. 断言失败后 context 进入**粘性错误**状态、后续操作全废（与 CUDA 一致），
+         用例里把失败段放在最后。
+
+      **反向验证**：把映射从 `llvm.trap` 换成 `llvm.nvvm.barrier0`（模拟「假保险丝」）→
+      e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**；形态断言（要求 PTX 含
+      `trap;` 且不得出现 `__assertfail`）同时变红。双档都能抓。
+
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
       [runtime-api-plan.md](../../coolruntime/docs/runtime-api-plan.md) 为准**，
@@ -646,7 +677,8 @@
       | `__byte_perm` / `__funnelshift_l`·`_r` | `prmt.b32` / `shf.l`·`shf.r` | 无 | R5 |
       | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
       | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | 需先确认**聚合（struct）值返回**能否翻译——wmma 走的是**出参 ABI**，值返回从未验证 | **S3 ✅ 已完成**：**值返回可翻译**（IL 保留函数类型 `P2 (float, float)`，调用节点 `type` 即 `P2`）；退化方案不必启用 | R5 / A.4 |
-      | 设备端 `printf` / `assert` | 与「宁可编不过、不要静默错值」的口径直接相关：**没有 assert 就没有运行期不变量检查** | **S3 ✅ 已完成**：**varargs 实参保留**（函数类型 `int (const char *, ...)`，`eok_call` 的 operands 链上能数到实际实参 `n`）—— 障碍不在 IL，在 hacc 侧发射与 FIFO 配置 | R6 |
+      | 设备端 `__assertfail` | ✅ **已完成（C22，改用 `trap`）**：`cool_assert(expr)` 失败即 `trap; exit;`，host 侧 sync 拿到 719。**拿不到消息文本**，但失败即报错 | **S3 ✅** | R6 |
+      | 设备端 `printf` | ❌ **否决（C22）**：`vprintf` 在纯 Driver API 加载 PTX 的路径下是**静默空桩**（返回 0、无输出，FIFO 也配过）。要做得自研输出通道 = 重造运行时 | — | R6 → **Non-Goal** |
 
       **建议起手顺序**（低成本高收益优先，不必按上表顺序）：
       1. ~~`__syncthreads_count/and/or` + `__ldg` 向量重载 + `roundf`~~ —— ✅ **已全部完成**

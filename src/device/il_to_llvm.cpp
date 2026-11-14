@@ -1233,6 +1233,10 @@ constexpr NoArgBuiltinMapping kNoArgBuiltins[] = {
     {"__threadfence", "llvm.nvvm.membar.gl"},
     {"__threadfence_block", "llvm.nvvm.membar.cta"},
     {"__threadfence_system", "llvm.nvvm.membar.sys"},
+    // 设备端断言（C22）：失败即 `trap; exit;`，host 侧 sync 拿到 launch failure。
+    // 走 trap 而不是 CUDA 的 `__assertfail`：后者在纯 Driver API 加载 PTX 的路径下
+    // 是**静默空桩**（实测见 build/spike_printf/ 与 docs/TODO.md C22）。
+    {"__cool_assert_fail", "llvm.trap"},
 };
 
 // 按名字查无参内建映射；未命中返回 nullptr。

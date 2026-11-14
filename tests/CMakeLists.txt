@@ -405,6 +405,41 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${HACC_COOLRUNTIME_INCLUDE}" "6")
         endif()
 
+        # C22 / coolrt R6 的一半：设备端断言 cool_assert → PTX trap。
+        # 形态断言要求 PTX 里真有 `trap`（而不是退化成空调用）。
+        set(_e2e_assert_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_assert_fail_run")
+        add_test(NAME e2e_hacc_assert_fail_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/assert_fail.cu"
+                    -o "${_e2e_assert_exe}")
+        add_test(NAME e2e_hacc_assert_fail_run
+            COMMAND "${_e2e_assert_exe}")
+        set_tests_properties(e2e_hacc_assert_fail_run PROPERTIES
+            DEPENDS e2e_hacc_assert_fail_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "assert OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_as_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_assert_fail.ptx")
+            set(_as_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_assert_fail.cil")
+            add_test(NAME golden_frontend_assert_fail
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_as_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/assert_fail.cu")
+            add_test(NAME golden_device_il_to_ptx_assert_fail
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_as_ptx}" "${_as_cil}")
+            set_tests_properties(golden_device_il_to_ptx_assert_fail PROPERTIES
+                DEPENDS golden_frontend_assert_fail)
+            # 必须真的是 trap 指令，且**不能**退化成对 __assertfail 的外部调用
+            # （那条路在纯 Driver API 下是静默空桩，见 spike_printf）。
+            add_test(NAME golden_device_il_to_ptx_assert_fail_instr
+                COMMAND sh -c "grep -qF 'trap;' \"$1\" && ! grep -qF '__assertfail' \"$1\""
+                        _ "${_as_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_assert_fail_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_assert_fail)
+        endif()
+
         # C16 / coolrt R7：动态共享内存（extern __shared__）—— 已支持，做正向 e2e + 形态断言。
         # 形态判据要「长度未知」：PTX 应为 `.extern .shared ... s_dyn[]`。
         # **实测订正**：把它写成 `s_dyn[4]` 并不会导致运行时错值（`.extern` 已表达大小由

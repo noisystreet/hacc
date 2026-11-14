@@ -6,6 +6,27 @@
 
 ### Added
 
+- **设备端断言 `cool_assert(expr)`（C22）；`printf` 经实测**否决**为 Non-Goal**：
+  断言失败即发射 PTX `trap; exit;`，host 侧 `coolDeviceSynchronize` 拿到
+  `coolErrorLaunchFailure`(719)。**拿不到断言消息文本**，但保证「失败即报错、不静默错值」。
+
+  **为什么不用 CUDA 的 `__assertfail` / `vprintf`（本轮最重要的实测）**：它们在 LLVM 19 里
+  都不是 intrinsic，PTX 里只是 `.extern .func` + `call.uni`；而用 Driver API 直接加载这种
+  PTX 时 —— `cuModuleLoadData` 成功、kernel **确实执行**（用标记值 777 排除「没跑」）、
+  sync 无错，但 **`vprintf` 返回 0 且 stdout 无输出**，即**静默空桩**（CUDA 的 printf 依赖
+  device runtime，驱动 JIT 只给符号占位）。先 `cuCtxSetLimit(PRINTF_FIFO_SIZE, 1MB)`
+  （配置成功、读回 1048576）再调用**仍然无输出**，所以不是 FIFO 没开。
+  → 支持 printf 只能自研输出通道（设备环形缓冲 + host 读回格式化），等于重造运行时，
+  与本项目定位不符，**建议永久 Non-Goal**。材料在 `build/spike_printf/`。
+
+  **两个实现细节**：① 宏不能用三目运算符（hacc 子集不含 `?:`），改用
+  `do { if (!(expr)) { __cool_assert_fail(); } } while (0)`；② 断言失败后 context 进入
+  **粘性错误**状态、后续操作全废（与 CUDA 一致），用例把失败段放最后。
+
+  **反向验证**：映射从 `llvm.trap` 换成 `llvm.nvvm.barrier0`（模拟「假保险丝」）→
+  e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**，形态断言
+  （要求 `trap;` 且不得出现 `__assertfail`）同时变红。`make check` 269/269。
+
 - **动态共享内存（`extern __shared__ T s[]`，C21）**：`coolicc` 把 file-scope 的
   `extern __shared__ T s[]` 发射成 `addrspace(3)` 的**外部**全局、类型 `[0 x T]`；
   实际字节数由启动参数 `sharedMem`（`<<<grid, block, sharedMem>>>` 的第三个）决定。
