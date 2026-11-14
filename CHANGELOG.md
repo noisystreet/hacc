@@ -43,6 +43,22 @@
 
 ### Added
 
+- **FP16 矩阵乘 `__half` + wmma 全链路（C30）**：设备端 `__float2half` → shared →
+  `cool_wmma_load_*` → m16n16k16 mma（f16×f16→f32）→ f32 输出，**实测 worst diff = 0**。
+
+  之前的 `wmma_e2e.cu` 用 `unsigned short` 位模式表造数据，那是在没有 `__half` 时的
+  权宜；现在走真实写法。
+
+### Fixed
+
+- **指针转换落到 `CreateIntCast` 生成非法 IR（C30）**：把 `__shared__` 数组传给
+  `const void*` 形参时产生 `sext ptr addrspace(3) to ptr`，LLVM verifier 直接拒绝。
+  `emit_scalar_cast` 此前只区分「浮点/非浮点」，指针被当整数。抽出
+  `emit_int_or_ptr_cast`，指针走 `CreatePointerCast`。
+  **这是 shared 数据进 wmma 的必经之路。**
+
+### Added
+
 - **FP16 标量 `__half` + `__float2half` / `__half2float`（C29）**。为 coblas/codnn 的
   FP16 路线打地基。
 

@@ -924,6 +924,19 @@ llvm::Value* translate_compare(an_expr_operator_kind op, an_expr_node_ptr expr, 
 
 // 标量转换的指令选择：整↔整、整↔浮、浮↔浮。
 // 与 translate_cast 的「是否真需要转换」判断分开，避免策略与指令选择堆在一个函数里。
+// 两边都不是浮点时的转换：指针走 addrspacecast/bitcast，整数走 intcast。
+//
+// **指针必须单独处理**：此前没有这个分支，指针会掉进 CreateIntCast，生成
+// `sext ptr addrspace(3) to ptr` 这种**非法 IR**（LLVM verifier 直接拒绝）。
+// 触发场景：把 `__shared__` 数组传给 `const void*` 形参（wmma 的 load）。
+llvm::Value* emit_int_or_ptr_cast(llvm::Value* v, llvm::Type* dst, bool src_unsigned,
+                                  KernelContext& kc) {
+    if (v->getType()->isPointerTy() && dst->isPointerTy()) {
+        return kc.builder.CreatePointerCast(v, dst);
+    }
+    return kc.builder.CreateIntCast(v, dst, /*isSigned=*/!src_unsigned);
+}
+
 llvm::Value* emit_scalar_cast(llvm::Value* v, llvm::Type* dst, bool src_unsigned, bool dst_unsigned,
                               KernelContext& kc) {
     llvm::Type* src = v->getType();
@@ -936,7 +949,7 @@ llvm::Value* emit_scalar_cast(llvm::Value* v, llvm::Type* dst, bool src_unsigned
         return kc.builder.CreateFPCast(v, dst);
     }
     if (!src_fp && !dst_fp) {
-        return kc.builder.CreateIntCast(v, dst, /*isSigned=*/!src_unsigned);
+        return emit_int_or_ptr_cast(v, dst, src_unsigned, kc);
     }
     if (!src_fp && dst_fp) {
         return src_unsigned ? kc.builder.CreateUIToFP(v, dst) : kc.builder.CreateSIToFP(v, dst);
@@ -2910,6 +2923,13 @@ void translate_decl(a_statement_ptr stmt, KernelContext& kc) {
                 kc.module, ty, /*isConstant=*/false, llvm::GlobalValue::InternalLinkage,
                 llvm::Constant::getNullValue(ty), gname, /*InsertBefore=*/nullptr,
                 llvm::GlobalValue::NotThreadLocal, /*AddressSpace=*/3);
+            // **关于对齐（已知限制，见 TODO C30）**：这里**不动** alignment，
+            // 交给 LLVM 的默认行为（实测 `.shared .align 8`）。
+            // 试过用 `v->type->alignment`，但那是**元素的自然对齐**（__half 得 2），
+            // `__attribute__((aligned(32)))` 并没有反映到 `a_type::alignment` 上 ——
+            // 设上去反而让对齐从 8 降到 2。wmma 要求 32 字节对齐，
+            // 目前靠「shared 段基址 + 各变量大小恰为 32 的倍数」达成，
+            // 改布局就可能失配，且只表现为数值错。
             kc.locals[v] = gv;
             continue;
         }

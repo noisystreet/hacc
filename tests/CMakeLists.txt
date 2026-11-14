@@ -498,6 +498,43 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "${CMAKE_CURRENT_BINARY_DIR}/optcheck")
         endif()
 
+        # FP16 矩阵乘：__half + wmma（C30）。验证「设备端 __float2half → shared →
+        # wmma m16n16k16 → f32」整条链路，而不是用位模式表造数据。
+        set(_wh_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma_half_run")
+        add_test(NAME e2e_hacc_wmma_half_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/wmma_half.cu"
+                    -o "${_wh_exe}")
+        add_test(NAME e2e_hacc_wmma_half_run
+            COMMAND "${_wh_exe}")
+        set_tests_properties(e2e_hacc_wmma_half_run PROPERTIES
+            DEPENDS e2e_hacc_wmma_half_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "wmmahalf OK")
+
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_wh_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma_half.cil")
+            set(_wh_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma_half.ptx")
+            add_test(NAME golden_frontend_wmma_half
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_wh_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/wmma_half.cu")
+            add_test(NAME golden_device_il_to_ptx_wmma_half
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_wh_ptx}" "${_wh_cil}")
+            set_tests_properties(golden_device_il_to_ptx_wmma_half PROPERTIES
+                DEPENDS golden_frontend_wmma_half)
+            # 形态：f16 转换 + wmma 三条真指令都必须出现。
+            # 若 shared 那条路径退化成 pure-global（数值仍可能对），这里能看出差别。
+            # 指令名照抄实测 PTX（`wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32`），
+            # 不要凭印象写成 `mma.sync...`。
+            add_test(NAME golden_device_il_to_ptx_wmma_half_instr
+                COMMAND sh -c "grep -qF 'cvt.rn.f16.f32' \"$1\" && grep -qF 'wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32' \"$1\" && grep -qF 'wmma.load.a.sync.aligned.row.m16n16k16.f16' \"$1\" && grep -qF '.shared' \"$1\""
+                        _ "${_wh_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_wmma_half_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_wmma_half)
+        endif()
+
         # FP16 标量：__half + __float2half / __half2float（P6 R5 延伸）。
         # __half 是 16 位 struct（不是 typedef 到 unsigned short），刻意让
         # `h + 1.0f` 编译失败，避免静默整数运算。

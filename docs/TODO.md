@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **291/291**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
+> `make check` **296/296**、零 SKIP（另有 `make check-strict`：SKIP 即失败）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 
 ---
@@ -662,7 +662,7 @@
       e2e 打印「断言失败却报成功 —— 静默错值，最坏情况」**变红**；形态断言（要求 PTX 含
       `trap;` 且不得出现 `__assertfail`）同时变红。双档都能抓。
 
-- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **291/291**（269 → 274，+5）。
+- [x] **C23 向量构造 `make_*` + 向量类型补全** —— `make check` **296/296**（269 → 274，+5）。
       跨仓：coolrt 加 8 条 `make_*` 声明与 8 个向量类型，hacc 加 `try_translate_make_call`。
 
       **实现**：`make_*` 是**聚合值返回**，用 `insertelement`/`insertvalue` 直接构造，
@@ -688,7 +688,7 @@
       **反向验证**：把落位的值反转（索引不变）→ 数值断言**红**、形态断言**仍绿** ——
       正好印证「字段顺序错了也编得过，只有数值能抓」。
 
-- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **291/291**
+- [x] **C24 `const` 聚合局部变量（`const float3 v = ...`）** —— `make check` **296/296**
       （测试数不变：修复体现在 `make_vectors.cu` **恢复 `const` 写法**，它因此成为回归）。
       纯 hacc 侧，coolrt 零改动。
 
@@ -711,7 +711,7 @@
       **把 `@<addr>` 规范化再 diff**（直接 diff 会因为地址不同产生上万行噪声），
       再按 `operation.kind` 做计数差 —— 一步就定位到具体是哪个 `eok_`。
 
-- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **291/291**（274 → 275，+1 diag）。
+- [x] **C25 诊断文案：说出具体是哪个运算符** —— `make check` **296/296**（274 → 275，+1 diag）。
 
       **动机**：C20 / C22 / C24 三次都栽在同一类坑上 —— 报「不支持的运算符」+ 一份笼统
       清单，用户无法判断是**自己写法越界**还是**编译器没收录**，只能靠猜；
@@ -732,7 +732,7 @@
       用例 `diag_operator_named`：正则要求运算符名**带引号**出现，一旦退化回笼统文案立刻红。
       反向验证：把文案改回旧版 → 测试红；恢复 → 绿。
 
-- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **291/291**（275 → 280，+5）。
+- [x] **C26 f32 SGEMM 探路（为 coblas/codnn 摸上限）** —— `make check` **296/296**（275 → 280，+5）。
 
       目的不是「实现 GEMM 库」，而是**用真实负载量出脚手架的实际上限**，
       顺便把语言子集的边界撞出来。结论：**能跑、数值正确，但只有峰值算力的 ~5%**。
@@ -773,7 +773,7 @@
       **对 coblas/codnn 的直接含义**：f32 路线现在可以开工，但预期上限就是峰值的几个百分点；
       要真正可用，优先级是 `#pragma unroll` > 寄存器分块 > `half` 类型 > `cp.async`。
 
-- [x] **C27 接入 LLVM 优化 pipeline（O2），端到端默认开启** —— `make check` **291/291**（280 → 281，+1）。
+- [x] **C27 接入 LLVM 优化 pipeline（O2），端到端默认开启** —— `make check` **296/296**（280 → 281，+1）。
 
       **根因比「缺 `#pragma unroll`」更深一层**：`emit_ptx` 里 `parse_ir_module` 之后
       直接 `addPassesToEmitFile`，**从来不做任何 IR 优化** —— 等价 `-O0`。
@@ -812,7 +812,7 @@
       **用例**：`e2e_hacc_opt_level_applied` —— 同一 `.cu` 分别走 hacc（-O2）与
       coolicc（-O0），两份 PTX 必须不同。反向验证：去掉 `-O2` → **红**；恢复 → 绿。
 
-- [x] **C28 SGEMM 寄存器分块 + FMA 融合** —— `make check` **291/291**（281 → 286，+5）。
+- [x] **C28 SGEMM 寄存器分块 + FMA 融合** —— `make check` **296/296**（281 → 286，+5）。
 
       在 C27 的 O2 基础上，把「每线程 1 个输出」改成 **TM×TN = 4×4 个累加器**。
       这是纯库代码手法，不需要编译器新特性 —— 靠 O2 把内层小循环展开、把 `acc[]`
@@ -858,7 +858,7 @@
       **已知盲区**：这类**性能**优化退化（比如把 TM/TN 改回 1）后，数值与形态断言
       都仍然通过 —— 只能靠人工 benchmark 发现。已在此处记录，避免误以为它有回归保护。
 
-- [x] **C29 FP16 标量：`__half` + 转换内建** —— `make check` **291/291**（286 → 291，+5）。
+- [x] **C29 FP16 标量：`__half` + 转换内建** —— `make check` **296/296**（286 → 291，+5）。
 
       为 coblas/codnn 的 FP16 路线打地基。**关键决策是类型的承载方式**：
 
@@ -889,6 +889,37 @@
       **尚未提供**：f16 算术（加乘）、`__half2` 打包运算。需要时先转 float 算。
       这两项要做 FP16 GEMM 的**计算**部分才需要；而 Tensor Core 路径（wmma）
       只要求数据是 f16 位布局，现在已能满足。
+
+- [x] **C30 FP16 矩阵乘：`__half` + wmma 全链路** —— `make check` **296/296**（291 → 296，+5）。
+
+      验证「设备端 `__float2half` → shared → `cool_wmma_load_*` → m16n16k16 mma
+      （f16×f16→f32）→ f32 输出」整条链路。**实测 worst diff = 0**（输入只用
+      2 的幂 / 简单值，f16 内精确、f32 累加无舍入）。
+
+      之前的 `wmma_e2e.cu` 用 `unsigned short` 位模式表造数据，那是在没有 `__half`
+      时的权宜；这个用例走真实写法。
+
+      **过程中撞出 3 个问题，修了 1 个**：
+
+      1. **`__shared__` 不能声明在文件作用域** —— hacc 明确报错，诊断清楚（不是坑）。
+      2. **【已修】指针 cast 落到了 `CreateIntCast`**：把 `__shared__` 数组传给
+         `const void*` 形参时，生成 `sext ptr addrspace(3) to ptr` 这种**非法 IR**。
+         `emit_scalar_cast` 此前只区分「浮点/非浮点」，指针被当成整数。
+         修法：抽出 `emit_int_or_ptr_cast`，指针走 `CreatePointerCast`
+         （跨地址空间自动变 `addrspacecast`）。
+         **这是 shared 数据进 wmma 的必经之路，不修就只能全走全局内存。**
+      3. **【未修，已记录】`__attribute__((aligned(32)))` 在 `__shared__` 上不生效**。
+         实测 PTX 是 `.shared .align 8`，而 wmma 的 load/store 要求 **32 字节**。
+         试过 `v->type->alignment`，但那是**元素的自然对齐**（`__half` 得 2），
+         aligned 属性并没有落到 `a_type::alignment` 上 —— 设上去反而从 8 降到 2，
+         已回滚。
+         目前**靠 shared 段基址 + 各数组大小恰为 32 的倍数**达成，改布局就可能失配，
+         而且只表现为数值错（与 KI-3 同类）。**要修得先搞清 aligned 属性在 IL 里的落点。**
+
+      **用例**：`tests/golden/e2e/wmma_half.cu`（单 tile 16×16×16，全量比对）。
+      形态断言要求 `cvt.rn.f16.f32` + `wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32`
+      + `wmma.load.a.sync.aligned.row.m16n16k16.f16` + `.shared` 同时出现。
+      *写断言时照抄实测 PTX 指令名* —— 凭印象写成 `mma.sync...` 会漏（这次就漏了一次）。
 
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +
