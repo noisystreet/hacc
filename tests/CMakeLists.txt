@@ -869,11 +869,12 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 COMMAND coolicc --from-il -arch=sm_80 -o "${_warp_ptx}" "${_warp_cil}")
             set_tests_properties(golden_device_il_to_ptx_warp_shfl PROPERTIES
                 DEPENDS golden_frontend_warp_shfl)
-            # 三种条件必须**同时**满足（&& 而非「任一命中」）。
+            # 九条指令必须**全部**出现（循环里任一缺失即失败），且 PTX 里不能有
+            # `.extern .func`（intrinsic 名字写错时会静默退化成外部调用）。
             # 用 grep -F（固定字符串）：正则模式下 CMake 的转义层数很难数对，
             # 多一层反斜杠就变成「匹配字面反斜杠」而静默失配。
             add_test(NAME golden_device_il_to_ptx_warp_shfl_instr
-                COMMAND sh -c "grep -qF 'shfl.sync.down.b32' \"$1\" && grep -qF 'vote.sync.ballot.b32' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                COMMAND sh -c "for p in shfl.sync.idx.b32 shfl.sync.up.b32 shfl.sync.down.b32 shfl.sync.bfly.b32 vote.sync.ballot.b32 vote.sync.any.pred vote.sync.all.pred bar.warp.sync activemask.b32; do grep -qF \"$p\" \"$1\" || exit 1; done; ! grep -qF '.extern .func' \"$1\""
                         _ "${_warp_ptx}")
             set_tests_properties(golden_device_il_to_ptx_warp_shfl_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_warp_shfl)

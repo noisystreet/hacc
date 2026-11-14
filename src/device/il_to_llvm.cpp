@@ -1760,7 +1760,8 @@ llvm::Value* try_translate_ldg_call(an_expr_node_ptr expr, KernelContext& kc) {
 // ---------------------------------------------------------------------------
 // warp 原语（P6 R4 第一批）：__shfl_down_sync / __ballot_sync
 // ---------------------------------------------------------------------------
-// 先只做两条，把「按实参类型选 intrinsic」这条路验通；其余按同一套映射补齐。
+// 九条内建全部落地。最初先做 2 条（down / ballot）验通了「按实参类型选 intrinsic」
+// 这条路，其余 7 条再按同一套铺开 —— 这个顺序值得保留：分派机制先验证，批量铺开才安全。
 //
 // S1 spike 给出的真名（材料在 hacc/build/spike_warp/，结论见 docs/TODO.md C16）：
 //   llvm.nvvm.shfl.sync.down.{i32,f32} → shfl.sync.down.b32（f32 也走 b32）
@@ -1773,21 +1774,36 @@ llvm::Value* try_translate_ldg_call(an_expr_node_ptr expr, KernelContext& kc) {
 //      光 grep 到 `vote` 字样会把函数名当指令（spike 第一版就是这么误判全绿的）。
 //   2. `mask` 是**显式操作数**；按老式 3 参数签名声明会被 llc 直接拒。
 //
-// width 固定 32（不支持把 warp 切成子段）；i64/f64 无 intrinsic，故不提供重载。
+// width 固定「整 warp 一段」（不支持切成子段）；i64/f64 无 intrinsic，故不提供重载。
+// __syncwarp 有 0 参与 1 参两个重载；__activemask 无参。
 enum class WarpBuiltinOp {
-    ShflDown,  // T __shfl_down_sync(unsigned mask, T var, unsigned delta)
-    Ballot,    // unsigned int __ballot_sync(unsigned mask, int predicate)
+    ShflIdx,     // T __shfl_sync(mask, var, srcLane)
+    ShflUp,      // T __shfl_up_sync(mask, var, delta)
+    ShflDown,    // T __shfl_down_sync(mask, var, delta)
+    ShflBfly,    // T __shfl_xor_sync(mask, var, laneMask) —— PTX 里叫 bfly
+    Ballot,      // unsigned int __ballot_sync(mask, pred)
+    Any,         // int __any_sync(mask, pred)
+    All,         // int __all_sync(mask, pred)
+    SyncWarp,    // void __syncwarp([mask]) —— 0 或 1 个实参
+    ActiveMask,  // unsigned int __activemask()
 };
 
 struct WarpBuiltinMapping {
     const char* name;
     WarpBuiltinOp op;
-    unsigned arity;
+    unsigned arity;  // SyncWarp 记 0，表示「0 或 1 个实参」（见 try_translate_warp_call）
 };
 
 constexpr WarpBuiltinMapping kWarpBuiltins[] = {
+    {"__shfl_sync", WarpBuiltinOp::ShflIdx, 3},
+    {"__shfl_up_sync", WarpBuiltinOp::ShflUp, 3},
     {"__shfl_down_sync", WarpBuiltinOp::ShflDown, 3},
+    {"__shfl_xor_sync", WarpBuiltinOp::ShflBfly, 3},
     {"__ballot_sync", WarpBuiltinOp::Ballot, 2},
+    {"__any_sync", WarpBuiltinOp::Any, 2},
+    {"__all_sync", WarpBuiltinOp::All, 2},
+    {"__syncwarp", WarpBuiltinOp::SyncWarp, 0},
+    {"__activemask", WarpBuiltinOp::ActiveMask, 0},
 };
 
 const WarpBuiltinMapping* find_warp_builtin(const char* name) {
@@ -1824,49 +1840,119 @@ llvm::Value* to_predicate(llvm::Value* v, KernelContext& kc) {
     return kc.builder.CreateICmpNE(v, llvm::ConstantInt::get(t, 0));
 }
 
-llvm::Value* emit_shfl_down(const std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
-                            KernelContext& kc) {
+// PTX 里四种 shuffle 模式的名字。注意 __shfl_xor_sync 对应 **bfly**（不是 xor）。
+const char* shfl_mode_name(WarpBuiltinOp op) {
+    switch (op) {
+        case WarpBuiltinOp::ShflIdx:
+            return "idx";
+        case WarpBuiltinOp::ShflUp:
+            return "up";
+        case WarpBuiltinOp::ShflDown:
+            return "down";
+        case WarpBuiltinOp::ShflBfly:
+            return "bfly";
+        default:
+            fail("内部错误：非 shuffle 操作进入了 shfl_mode_name");
+    }
+    return nullptr;
+}
+
+// NVVM 的 shfl intrinsic 只有 i32 / f32 两档，没有 64 位变体。
+const char* shfl_type_suffix(llvm::Type* ty, an_expr_node_ptr expr) {
+    if (ty->isIntegerTy(32)) {
+        return "i32";
+    }
+    if (ty->isFloatTy()) {
+        return "f32";
+    }
+    fail(
+        "warp shuffle 只支持 int / unsigned int / float：LLVM 19 对 64 位类型没有 shfl "
+        "intrinsic（CUDA 的实现是拆成两个 b32，hacc 未实现）",
+        expr->position);
+    return nullptr;
+}
+
+llvm::Value* emit_shfl(WarpBuiltinOp op, const std::vector<llvm::Value*>& args,
+                       an_expr_node_ptr expr, KernelContext& kc) {
     llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
     llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
     llvm::Value* var = args[1];
     llvm::Type* var_ty = var->getType();
+    const char* suffix = shfl_type_suffix(var_ty, expr);
 
-    // 只有 i32 / f32 两档 —— 与 NVVM intrinsic 的重载集合一致。
-    const char* suffix = nullptr;
-    if (var_ty->isIntegerTy(32)) {
-        suffix = "i32";
-    } else if (var_ty->isFloatTy()) {
-        suffix = "f32";
-    } else {
-        fail(
-            "__shfl_down_sync 只支持 int / unsigned int / float：LLVM 19 对 64 位类型没有 "
-            "shfl intrinsic（CUDA 的实现是拆成两个 b32，hacc 未实现）",
-            expr->position);
-    }
-
-    const std::string name = std::string("llvm.nvvm.shfl.sync.down.") + suffix;
+    const std::string name =
+        std::string("llvm.nvvm.shfl.sync.") + shfl_mode_name(op) + "." + suffix;
     llvm::Function* fn =
         get_or_declare_intrinsic(module, name.c_str(), var_ty, {i32, var_ty, i32, i32});
-    // 第 4 个操作数是 PTX 的 `c`（**段掩码**，全 warp = 31），不是「宽度 32」：
-    // 传 32 时该位域溢出，段退化成一个 lane，于是每个 lane 都拿回自己的值 ——
-    // 数值上表现为 `sum = v * 2^5`，而 PTX 形态完全正常（实测踩过）。
+    // 第 4 个操作数是 PTX 的 `c`（clamp），**各模式的取值方向不同**：
+    //   .down / .idx / .bfly → 段上界 **31**
+    //   .up                  → 段下界 **0**
+    // 传错不会报错，只会让每个 lane 拿回自己的值（实测踩过两次：down 传 32、
+    // up 沿用 down 的 31），而 **PTX 形态完全正常** —— 只有数值断言能抓。
+    const unsigned clamp = (op == WarpBuiltinOp::ShflUp) ? 0u : 31u;
+    // 第 3 个实参：idx 是 srcLane、up/down 是 delta、bfly 是 laneMask，都按 i32 传。
     return kc.builder.CreateCall(
-        fn, {to_i32(args[0], kc), var, to_i32(args[2], kc), llvm::ConstantInt::get(i32, 31)});
+        fn, {to_i32(args[0], kc), var, to_i32(args[2], kc), llvm::ConstantInt::get(i32, clamp)});
 }
 
-llvm::Value* emit_ballot(const std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
-                         KernelContext& kc) {
+// ballot 直接返回 i32 掩码；any/all 的 intrinsic 返回 i1，而 CUDA 侧返回 int，
+// 故零扩展到 i32（用户只该判断非 0，不要依赖具体非零值）。
+llvm::Value* emit_vote(WarpBuiltinOp op, const std::vector<llvm::Value*>& args,
+                       an_expr_node_ptr expr, KernelContext& kc) {
     llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
     llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
     llvm::Type* i1 = llvm::Type::getInt1Ty(kc.ctx);
 
     llvm::Value* pred = to_predicate(args[1], kc);
     if (pred == nullptr) {
-        fail("__ballot_sync 的第二个实参必须是整型谓词", expr->position);
+        fail("vote 系内建（__ballot/__any/__all_sync）的第二个实参必须是整型谓词", expr->position);
     }
-    llvm::Function* fn =
-        get_or_declare_intrinsic(module, "llvm.nvvm.vote.ballot.sync", i32, {i32, i1});
-    return kc.builder.CreateCall(fn, {to_i32(args[0], kc), pred});
+
+    if (op == WarpBuiltinOp::Ballot) {
+        llvm::Function* fn =
+            get_or_declare_intrinsic(module, "llvm.nvvm.vote.ballot.sync", i32, {i32, i1});
+        return kc.builder.CreateCall(fn, {to_i32(args[0], kc), pred});
+    }
+
+    const bool is_any = (op == WarpBuiltinOp::Any);
+    llvm::Function* fn = get_or_declare_intrinsic(
+        module, is_any ? "llvm.nvvm.vote.any.sync" : "llvm.nvvm.vote.all.sync", i1, {i32, i1});
+    llvm::Value* result = kc.builder.CreateCall(fn, {to_i32(args[0], kc), pred});
+    return kc.builder.CreateZExt(result, i32);
+}
+
+// __syncwarp([mask])：无实参时按「全 warp 参与」处理（与 CUDA 的默认 mask 一致）。
+llvm::Value* emit_syncwarp(const std::vector<llvm::Value*>& args, KernelContext& kc) {
+    llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::Value* mask =
+        args.empty() ? llvm::ConstantInt::get(i32, 0xffffffffULL) : to_i32(args[0], kc);
+    llvm::Function* fn = get_or_declare_intrinsic(module, "llvm.nvvm.bar.warp.sync",
+                                                  llvm::Type::getVoidTy(kc.ctx), {i32});
+    return kc.builder.CreateCall(fn, {mask});
+}
+
+llvm::Value* emit_activemask(KernelContext& kc) {
+    llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::Function* fn = get_or_declare_intrinsic(module, "llvm.nvvm.activemask", i32, {});
+    return kc.builder.CreateCall(fn, {});
+}
+
+// 按 op 分派到对应发射器。**故意不写成一个大 switch**：9 个 case 会把圈复杂度
+// 直接顶过门限（本项目 CCN 门限 10）。
+llvm::Value* emit_warp_builtin(const WarpBuiltinMapping& m, const std::vector<llvm::Value*>& args,
+                               an_expr_node_ptr expr, KernelContext& kc) {
+    if (m.op == WarpBuiltinOp::SyncWarp) {
+        return emit_syncwarp(args, kc);
+    }
+    if (m.op == WarpBuiltinOp::ActiveMask) {
+        return emit_activemask(kc);
+    }
+    if (m.op == WarpBuiltinOp::Ballot || m.op == WarpBuiltinOp::Any || m.op == WarpBuiltinOp::All) {
+        return emit_vote(m.op, args, expr, kc);
+    }
+    return emit_shfl(m.op, args, expr, kc);
 }
 
 llvm::Value* try_translate_warp_call(an_expr_node_ptr expr, KernelContext& kc) {
@@ -1885,18 +1971,15 @@ llvm::Value* try_translate_warp_call(an_expr_node_ptr expr, KernelContext& kc) {
     }
 
     std::vector<llvm::Value*> args = translate_builtin_args(callee, kc);
-    if (args.size() != mapping->arity) {
-        fail(std::string(name) + " 需要 " + std::to_string(mapping->arity) + " 个实参（实际 " +
-                 std::to_string(args.size()) + " 个）",
+    // __syncwarp 有 0 参与 1 参两个重载，arity 记 0 表示「最多 1 个」。
+    const bool arity_ok = (mapping->op == WarpBuiltinOp::SyncWarp)
+                              ? (args.size() <= 1)
+                              : (args.size() == mapping->arity);
+    if (!arity_ok) {
+        fail(std::string(name) + " 的实参个数不对（实际 " + std::to_string(args.size()) + " 个）",
              expr->position);
     }
-    switch (mapping->op) {
-        case WarpBuiltinOp::ShflDown:
-            return emit_shfl_down(args, expr, kc);
-        case WarpBuiltinOp::Ballot:
-            return emit_ballot(args, expr, kc);
-    }
-    return nullptr;
+    return emit_warp_builtin(*mapping, args, expr, kc);
 }
 
 // ---------------------------------------------------------------------------

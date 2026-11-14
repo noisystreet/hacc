@@ -1,14 +1,16 @@
-// P6 R4 第一批：warp 原语（__shfl_down_sync / __ballot_sync）。
+// P6 R4：warp 原语九条（__shfl_{idx,up,down,xor}_sync / __ballot/__any/__all_sync /
+// __syncwarp / __activemask）。
 //
-// 断言分三类：
-//   1. shfl_down 做 warp reduce：**逐 lane** 比对部分和（每个 lane 的 sum 是从它
-//      到 warp 末尾的精确和，可手算），不是只看 lane 0。
-//   2. ballot：把「哪些 lane 满足条件」当掩码整字比对。
-//   3. **反向验证**：故意用错 delta（15 而非 16）走的另一条路径，其结果必须
-//      与正确归约值**不相等** —— 否则「怎么实现都相等」也能一片绿。
+// 断言分四类：
+//   1. shfl_down 做 warp reduce：**逐 lane** 的部分和由 host 侧模拟同一棵归约树给出；
+//      lane0 另外硬断言 == 528（完整归约和，可手算，也是 plan 的验收口径）。
+//   2. idx / up / xor 三条各取一个**结构上不同**的形态（反转 / 前移 / 异或配对），
+//      期望都能直接算出来。
+//   3. ballot / any / all 的掩码与布尔值；activemask 全活跃应为 0xffffffff。
+//   4. **反向验证**：错 delta 的结果必须与正确归约值**不相等** —— 否则「怎么实现都相等」
+//      也能一片绿。
 //
-// 两个 warp（64 线程）顺带验证 warp 间互不干扰：lane 用 threadIdx.x & 31，
-// 若实现把 warp 边界搞错，warp1 的结果会串到 warp0。
+// 两个 warp（64 线程）顺带验证 warp 间互不干扰：lane 用 threadIdx.x & 31。
 //
 // 操作数一律依赖主机传入的 base：字面量会被常量折叠，PTX 里可能根本不出现
 // shfl/vote 指令，golden 形态断言就成了空转（int_builtins 踩过这个坑）。
@@ -18,14 +20,17 @@
 
 #define FULL 0xffffffffu
 #define NTHREADS 64 /* 2 个 warp */
-#define OUT_PER_LANE 4
+#define OUT_PER_LANE 10
 
 __global__ void warp_k(int* out, int base) {
     const unsigned int lane = threadIdx.x & 31u;
-
     const int v = base + (int)lane;
 
-    /* 标准 shfl_down 归约树：lane i 最终拿到 Σ(v[i..31])。 */
+    /* 两个重载都编过即可（数值上无副作用）。 */
+    __syncwarp();
+    __syncwarp(FULL);
+
+    /* 标准 shfl_down 归约树：lane i 最终拿到某个部分和（只有 lane0 是完整和）。 */
     int sum = v;
     sum += __shfl_down_sync(FULL, sum, 16);
     sum += __shfl_down_sync(FULL, sum, 8);
@@ -36,21 +41,40 @@ __global__ void warp_k(int* out, int base) {
     /* 错法参照：只做一步且 delta 传 15（正确应为 16）。 */
     const int wrong = v + __shfl_down_sync(FULL, v, 15);
 
-    /* ballot：哪些 lane 的 v 是偶数。 */
+    /* idx：lane i 取 lane (31-i) 的 v → 整个 warp 反转。 */
+    const int reversed = __shfl_sync(FULL, v, 31 - (int)lane);
+
+    /* up：lane i 取 lane i-1；lane0 越界 → 取自身。 */
+    const int upv = __shfl_up_sync(FULL, v, 1);
+
+    /* xor(1)：lane i 与 lane i^1 配对。 */
+    const int xorv = __shfl_xor_sync(FULL, v, 1);
+
     const unsigned int evens = __ballot_sync(FULL, (v & 1) == 0);
+    /* any 与 all 用**同一个谓词**，这样两者结果必然不同（any=1、all=0）——
+     * 否则把它们实现互换也抓不到（any(v>16)=1 与 all(v>0)=1 恰好都是 1）。 */
+    const int anyv = __any_sync(FULL, v > 16);
+    const int allv = __all_sync(FULL, v > 16);
+    const unsigned int amask = __activemask();
 
     const int at = threadIdx.x * OUT_PER_LANE;
     out[at + 0] = sum;
     out[at + 1] = wrong;
     out[at + 2] = (int)evens;
     out[at + 3] = (int)lane;
+    out[at + 4] = reversed;
+    out[at + 5] = upv;
+    out[at + 6] = xorv;
+    out[at + 7] = anyv;
+    out[at + 8] = allv;
+    out[at + 9] = (int)amask;
 }
 
 /* host 侧模拟同一棵 shfl_down 归约树，得到逐 lane 的期望值。
  *
  * **不能用「Σ_{k=lane..31}」这种后缀和公式**：.down 树里只有 lane0 会累到完整和，
  * 其它 lane 得到的是「按 delta 位模式可达」的子集。第一版测试就这么算错，表现为
- * warp0 lane1 期望 527、实际 320 —— **实现是对的、期望是错的**，白白怀疑了一轮。
+ * warp0 lane1 期望 527、实际 320 —— **实现是对的、期望是错的**。
  *
  * 越界（lane + delta > 31）时 PTX 返回自身，与 CUDA 一致，模拟里照此处理。 */
 static void simulate_down(int base, int out_sim[NTHREADS]) {
@@ -72,6 +96,50 @@ static void simulate_down(int base, int out_sim[NTHREADS]) {
     for (int i = 0; i < NTHREADS; ++i) {
         out_sim[i] = cur[i];
     }
+}
+
+/* 逐 lane 检查 shfl 的三种形态 + vote 系 + activemask。返回失败条数。 */
+static int check_extended(int base, const int* h) {
+    const int want_any = 1; /* v = base..base+31 中至少一个 > 16 */
+    const int want_all = 0; /* 但不是全部 > 16（v 从 base 起，前段不满足） */
+    int failed = 0;
+
+    for (int i = 0; i < NTHREADS; ++i) {
+        const int lane = i & 31;
+        const int at = i * OUT_PER_LANE;
+        const int v = base + lane;
+
+        const int want_idx = base + (31 - lane);
+        const int want_up = (lane == 0) ? v : base + (lane - 1); /* 越界取自身 */
+        const int want_xor = base + (lane ^ 1);
+
+        if (h[at + 4] != want_idx) {
+            printf("warpShfl FAIL: lane%d shfl_idx = %d, want %d\n", i, h[at + 4], want_idx);
+            ++failed;
+        }
+        if (h[at + 5] != want_up) {
+            printf("warpShfl FAIL: lane%d shfl_up = %d, want %d\n", i, h[at + 5], want_up);
+            ++failed;
+        }
+        if (h[at + 6] != want_xor) {
+            printf("warpShfl FAIL: lane%d shfl_xor = %d, want %d\n", i, h[at + 6], want_xor);
+            ++failed;
+        }
+        if (h[at + 7] != want_any) {
+            printf("warpShfl FAIL: lane%d any = %d, want %d\n", i, h[at + 7], want_any);
+            ++failed;
+        }
+        if (h[at + 8] != want_all) {
+            printf("warpShfl FAIL: lane%d all = %d, want %d\n", i, h[at + 8], want_all);
+            ++failed;
+        }
+        if ((unsigned int)h[at + 9] != FULL) {
+            printf("warpShfl FAIL: lane%d activemask = 0x%08X, want 0x%08X\n", i,
+                   (unsigned int)h[at + 9], FULL);
+            ++failed;
+        }
+    }
+    return failed;
 }
 
 int main() {
@@ -121,11 +189,13 @@ int main() {
         }
     }
 
-    /* lane0 必须等于完整归约和（这是唯一能直接手算的值，也是 plan 的验收口径）。 */
+    /* lane0 必须等于完整归约和（唯一能直接手算的值，也是 plan 的验收口径）。 */
     if (h[0] != 528) {
         printf("warpShfl FAIL: lane0 归约和 = %d, want 528\n", h[0]);
         ++failed;
     }
+
+    failed += check_extended(base, h);
 
     for (int w = 0; w < 2; ++w) {
         const int at0 = (w * 32) * OUT_PER_LANE;

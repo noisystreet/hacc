@@ -6,23 +6,27 @@
 
 ### Added
 
-- **warp 原语第一批（`__shfl_down_sync` / `__ballot_sync`，C19）**：`coolicc` 新增
-  `try_translate_warp_call`（挂进 `kCallTranslators`），把两条内建映射到
-  `llvm.nvvm.shfl.sync.down.{i32,f32}` 与 `llvm.nvvm.vote.ballot.sync`，
-  PTX 落 `shfl.sync.down.b32` / `vote.sync.ballot.b32`。
-  按**实参类型**选 intrinsic 后缀（`int`/`unsigned` → `i32`，`float` → `f32`），
-  这正是 S1 spike 指出的真正工作量所在；`double`/`long long` 无 64 位 shfl intrinsic，
+- **warp 原语九条全部落地（`__shfl_{idx,up,down,xor}_sync` / `__ballot`·`__any`·`__all_sync` /
+  `__syncwarp` / `__activemask`，C19）**：`coolicc` 的 `try_translate_warp_call`
+  映射到 `llvm.nvvm.shfl.sync.{idx,up,down,bfly}.{i32,f32}`、`llvm.nvvm.vote.{ballot,any,all}.sync`、
+  `llvm.nvvm.bar.warp.sync`、`llvm.nvvm.activemask`。按**实参类型**选后缀
+  （`int`/`unsigned` → `i32`，`float` → `f32`）；`double`/`long long` 无 64 位 shfl intrinsic，
   故明确报错（不静默错值）。
+  分派链用「分组 if」而**不是**一个大 switch：9 个 case 会把圈复杂度直接顶过门限。
 
-  **本轮唯一的实质 bug 及其信号（值得记住）**：PTX `shfl.sync.*.b32` 的第 4 个操作数是
-  **段掩码（全 warp = 31）**，我最初按「宽度 32」传，导致位域溢出、段退化成一个 lane ——
-  **每个 lane 都拿回自己的值**，数值上表现为 `sum = v × 2^5`，而 **PTX 形态完全正常**，
-  形态断言照常绿。这类错误只有数值断言能抓，是「数值 + 形态」双档必须并存的新实证。
+  **本轮唯一的实质 bug，且踩了两次（值得记住）**：PTX `shfl.sync.*.b32` 的第 4 个操作数 `c`
+  是 **clamp**，**方向随模式而变** —— `.down` / `.idx` / `.bfly` 用**段上界 31**，
+  `.up` 用**段下界 0**。① 最初把 down 按「宽度 32」传：位域溢出、段退化成一个 lane，
+  每个 lane 拿回自己的值（`sum = v × 2^5`）；② 铺开时 up 沿用 down 的 31，同样退化成
+  「返回自身」。**两次 PTX 形态都完全正常**，只有数值断言能抓 —— 与 `__ldg` 那次一起，
+  成为「数值 + 形态」双档必须并存的最强实证。
 
-  用例 `tests/golden/e2e/warp_shfl.cu`：32 lane 归约（lane0 精确 528）、ballot 掩码整字
-  比对、错误 delta 必须给出不同值（区分力），外加 golden 形态断言要求 PTX 里
-  **没有** `.extern .func`（intrinsic 名字写错时会静默退化成外部调用）。
-  反向验证：把 `down` 注入成 `up` → 数值与形态**双双变红**。`make check` 259/259。
+  用例 `tests/golden/e2e/warp_shfl.cu`：32 lane 归约（lane0 精确 528，逐 lane 期望由 host
+  模拟同一棵归约树得出）、idx/up/xor 三种形态逐 lane 比对、vote 系与 activemask、
+  错误 delta 必须给出不同值（区分力）。形态断言要求九条指令**全部**出现且 PTX 里
+  **没有** `.extern .func`。
+  反向验证两次：把 `.down` 注入成 `.up` → 数值与形态双红；把 `any`/`all` 互换 →
+  数值精准红（前提是用例让两者用**同一个谓词**，否则互换抓不到）。`make check` 259/259。
 
 - **成员左值（`v.x = ...` / `out4[i].x = ...` / `p->f = ...`，C18）**：赋值左边不再只认
   变量与 `*p`。实现上没有另写一套左值逻辑，而是把「成员访问」统一成**成员地址**
