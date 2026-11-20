@@ -246,6 +246,10 @@ C++ 语义上 `(void)e` 根本不是转换，而是**丢弃值**：求值 `e`、
 | 5 / 10 / 30 | ✅ 正确 |
 | 50 / 100 / 200 / 5000 / 100000 | ❌ 报错（`700`），值未写入 |
 
+> 上表是 C11 时期（旧递归体）的历史观测；2026-11-14 换成带数据依赖的递归体后，
+> **只重测了 `n=50`（默认栈 → 报错；64 KiB → 算对）与 `n=100000`（64 KiB 下仍溢出）**，
+> 中间几档没有用例覆盖。**别把这张表当成当前实测的全部。**
+
 **改用例时踩到的坑（务必记住）**：C27 给端到端接入 `-O2` 之后，原来那句
 `return n + rec_sum(n - 1)` 被 LLVM **闭式化成 `n(n+1)/2`**，PTX 里连 `call.uni`
 都没有。于是 `recursion.cu` **数值全绿，却完全没测到递归**——把栈设回 1 KiB
@@ -275,6 +279,8 @@ coolDeviceSetLimit(coolLimitStackSize, 64 * 1024);   // 底层 cuCtxSetLimit(CU_
 
 它会按需初始化上下文，直接调即可；`coolDeviceGetLimit` 可读回确认生效。
 **实测（64 KiB）**：n=50 算对；极端深度 n=100000 仍溢出（属预期，见「验收方式」）。
+传 **0** 会被 coolrt 拒绝（`coolErrorInvalidValue`）—— 驱动本身接受 0，但 0 栈意味着
+之后任何设备函数调用都必然失败。
 
 历史写法（仅作对照）：手写 `extern "C" int cuCtxSetLimit(int, unsigned long)`，
 `CU_LIMIT_STACK_SIZE = 0x00`（**不是 0x08**，写错返回 800 NOT_SUPPORTED）。

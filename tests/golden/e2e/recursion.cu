@@ -31,11 +31,15 @@ __device__ long long rec_sum(const int* v, int mask, int i, int n) {
     return rec_sum(v, mask, i + 1, n) + (long long)v[i & mask];
 }
 
-__global__ void k(long long* out, const int* v, int n) { out[0] = rec_sum(v, 7, 0, n); }
+__global__ void k(long long* out, const int* v, int n) {
+    out[0] = rec_sum(v, REC_CYCLE - 1, 0, n);
+}
 
-// 期望值：v[] 的 1..8 循环相加。
+// 期望值：v[] 的 1..REC_CYCLE 循环相加。
 static long long expected_sum(int n) {
-    const long long full = (long long)(n / REC_CYCLE) * 36;  // 1+2+…+8 = 36
+    /* 一个完整循环的和：1+2+…+REC_CYCLE。**不要写死 36** —— 那样改 REC_CYCLE 就静默算错。 */
+    const long long cycle = (long long)REC_CYCLE * (REC_CYCLE + 1) / 2;
+    const long long full = (long long)(n / REC_CYCLE) * cycle;
     const int rem = n % REC_CYCLE;
     return full + (long long)rem * (rem + 1) / 2;
 }
@@ -101,8 +105,16 @@ int main() {
     //    默认 1 KiB 栈下 n=50 会溢出（KI-4：同步报错、结果保持初值），
     //    所以这一步同时验证两件事：coolrt 的限制接口真的生效，且溢出是可解的。
     size_t stack = 0;
-    if (coolDeviceSetLimit(coolLimitStackSize, (size_t)(64 * 1024)) != coolSuccess) {
-        printf("recursion FAILED: coolDeviceSetLimit(coolLimitStackSize) 调用失败\n");
+    const coolError_t set_err = coolDeviceSetLimit(coolLimitStackSize, (size_t)(64 * 1024));
+    if (set_err == coolErrorUnsupportedLimit) {
+        /* 能力缺失 ≠ 递归坏了：按三态口径 SKIP，别报成 FAIL（与 C4 的
+         * 「无设备 → 77 / 初始化失败 → 1」同一套判据）。 */
+        printf("recursion SKIP: 本设备/驱动不支持 coolLimitStackSize\n");
+        return 77;
+    }
+    if (set_err != coolSuccess) {
+        printf("recursion FAILED: coolDeviceSetLimit(coolLimitStackSize) 失败（er=%d）\n",
+               (int)set_err);
         return 1;
     }
     if (coolDeviceGetLimit(&stack, coolLimitStackSize) != coolSuccess ||
