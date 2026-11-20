@@ -219,24 +219,39 @@ C++ 语义上 `(void)e` 根本不是转换，而是**丢弃值**：求值 `e`、
 
 ## KI-4 递归设备函数可用，但深度受 1 KiB 调用栈限制（超出后是**静默错值**）
 
-- **状态**：⚠️ **平台限制，不是缺陷**（登记以便使用者知道；不做「修复」）
+- **状态**：✅ **已有正面解法**（2026-11-14：coolrt 封装了 `coolDeviceSetLimit`）。
+  默认 1 KiB 栈仍然只够约 30 层 —— 这部分是平台限制；但调用方现在有官方手段调大，
+  不必再自己声明 `cuCtxSetLimit`。
 - **发现于**：C11 余项排查（2026-10）。原 TODO 写着「递归的设备函数会生成 PTX 但 `ptxas`
   会拒绝（CUDA 不支持递归）」——**实测不成立**，见下。
 - **影响面**：所有 `__device__` 递归（含互递归）
 - **严重度**：中（若不检查 `coolDeviceSynchronize` 返回值，就是静默错值）
-- **回归测试**：`tests/golden/e2e/recursion.cu`（`e2e_hacc_recursion_run`）
+- **回归测试**：`tests/golden/e2e/recursion.cu`（`e2e_hacc_recursion_run`，含「栈调大后
+  n=50 必须算对」）+ 形态断言 `golden_device_il_to_ptx_recursion_call`（PTX 里必须有
+  `call.uni`，见下方「改用例时踩到的坑」）
 
 ### 症状
 
-递归深度较浅时结果正确；深度一大，`coolDeviceSynchronize` 返回 `999`
-（`cudaErrorUnknown`），**结果槽位保持初值**——不崩溃、不报错（除了那个返回码）。
+递归深度较浅时结果正确；深度一大，`coolDeviceSynchronize` 报错、**结果槽位保持初值**
+——不崩溃，但也不算成功。
 
-本机（RTX 4060 Laptop / sm_89 / 驱动 595.58.03）实测的深度界限：
+**返回码**：早先记录为 `999`（`coolErrorUnknown`）；P6 R2 补齐错误码后，2026-11-14
+本机实测是 **`700`（`coolErrorIllegalAddress`）**——栈越界被驱动归到非法访存，
+语义更贴切。看到任一个都应先怀疑「调用栈不够」。
+
+本机（RTX 4060 Laptop / sm_89 / 驱动 595.58.03）实测的深度界限（**默认 1 KiB 栈**）：
 
 | 深度 n | 结果 |
 | --- | --- |
-| 5 / 10 / 30 | ✅ 正确（`n*(n+1)/2`） |
-| 50 / 100 / 200 / 5000 / 100000 | ❌ `sync_er=999`，值未写入 |
+| 5 / 10 / 30 | ✅ 正确 |
+| 50 / 100 / 200 / 5000 / 100000 | ❌ 报错（`700`），值未写入 |
+
+**改用例时踩到的坑（务必记住）**：C27 给端到端接入 `-O2` 之后，原来那句
+`return n + rec_sum(n - 1)` 被 LLVM **闭式化成 `n(n+1)/2`**，PTX 里连 `call.uni`
+都没有。于是 `recursion.cu` **数值全绿，却完全没测到递归**——把栈设回 1 KiB
+它照样通过（2026-11-14 实测确认，反向验证时才暴露）。现在递归体每层读一次全局内存
+（结果依赖运行时数据，无法归纳），并由形态断言 `golden_device_il_to_ptx_recursion_call`
+锁住 `call.uni`。这是 AGENTS ① 的又一实例：**只有数值断言等于没测语义**。
 
 ### 根因
 
@@ -250,29 +265,45 @@ C++ 语义上 `(void)e` 根本不是转换，而是**丢弃值**：求值 `e`、
 
 ### 当前绕过
 
+**首选**（P6 R1 附带，2026-11-14 起，别再自己写 driver API）：
+
 ```c
-// CU_LIMIT_STACK_SIZE = 0x00（注意不是 0x08 —— 写错会返回 800 NOT_SUPPORTED）
-extern "C" int cuCtxSetLimit(int limit, unsigned long value);
-cuCtxSetLimit(0x00, 64UL * 1024);   // 必须在 context 建好之后（比如首次 coolMalloc 之后）
+#include <cool/cool_runtime.h>
+
+coolDeviceSetLimit(coolLimitStackSize, 64 * 1024);   // 底层 cuCtxSetLimit(CU_LIMIT_STACK_SIZE)
 ```
 
-实测调到 64 KiB 后 n=200 通过。**coolrt 目前未封装这个调用**，用户要自己写 driver API。
+它会按需初始化上下文，直接调即可；`coolDeviceGetLimit` 可读回确认生效。
+**实测（64 KiB）**：n=50 算对；极端深度 n=100000 仍溢出（属预期，见「验收方式」）。
+
+历史写法（仅作对照）：手写 `extern "C" int cuCtxSetLimit(int, unsigned long)`，
+`CU_LIMIT_STACK_SIZE = 0x00`（**不是 0x08**，写错返回 800 NOT_SUPPORTED）。
 
 ### 修复方向（若要排期）
 
-1. **coolrt 封装 `coolDeviceSetLimit`**（对齐 `cudaDeviceSetLimit`）——最小、收益明确。
+1. ~~**coolrt 封装 `coolDeviceSetLimit`**（对齐 `cudaDeviceSetLimit`）~~ —— ✅ **已完成**
+   （2026-11-14）：`coolDeviceSetLimit` / `coolDeviceGetLimit` + `coolLimit` 枚举，
+   单测 `test_limit`，回归锚点就是本条的 `recursion.cu`。
 2. **不做「前端拦截递归」**：递归在 sm_89 上合法可用，拦掉等于禁掉有效用法；
    而且静态也无法判定运行期深度，拦不准。
 
 ### 验收方式
 
-`recursion.cu` 断言的是下面两条，而不是「递归能不能用」：
+`recursion.cu` 断言的是下面三条，而不是「递归能不能用」：
 
 - 浅递归（n=10）**必须算对** —— 防止有人以「递归不支持」为由加拦截；
+- **把栈调到 64 KiB 后，n=50 必须算对** —— 这是 KI-4 的正解回归锚点；
 - 深递归（n=100000）**要么算对、要么报错**，**绝不接受「sync_er=0 但值是错的」**。
 
-已做反向验证：把 kernel 实参改成 `n-1`（故意算错），用例报
-`FAILED[shallow]: n=10 sync_er=0 got=45 want=55` 并退出码 1。
+反向验证（两条都做过，2026-11-14）：
+
+1. 把 `coolDeviceSetLimit` 的 64 KiB 改回 1 KiB → `e2e_hacc_recursion_run` 变红：
+   `recursion FAILED[stack-64K]: n=50 sync_er=700 got=-1 want=219`（报错点正是预期那一步）；
+2. 把递归体改回可归纳的形状（`+ 1`）→ `golden_device_il_to_ptx_recursion_call` 变红
+   —— 证明形态断言能独立抓住「递归被优化掉」，不依赖数值断言。
+
+（历史记录：更早还把 kernel 实参改成 `n-1` 做过一次数值注入，报
+`FAILED[shallow]: n=10 sync_er=0 got=45 want=55`。）
 
 ---
 

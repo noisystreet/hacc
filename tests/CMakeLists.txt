@@ -1614,8 +1614,10 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             set_tests_properties(e2e_hacc_multi_tu_rejects_dup_stem PROPERTIES
                 PASS_REGULAR_EXPRESSION "多个输入同名")
 
-            # C11 余项：递归设备函数的现状锁定（不是「拦住递归」，而是锁定两条性质：
-            # 浅递归必须算对；深递归要么对、要么报错，不许静默错值）。
+            # C11 余项 + P6 coolDeviceSetLimit：递归设备函数的现状锁定。
+            # 不是「拦住递归」，而是锁定三条性质：
+            #   ① 浅递归必须算对；② 把 per-thread 栈调大后 n=50 必须算对；
+            #   ③ 深递归要么对、要么报错，不许静默错值。
             # 实测：PTX 是真 .func + call.uni；默认 1 KiB/thread 调用栈只够约 30 层。
             set(_recursion_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_recursion_run")
             add_test(NAME e2e_hacc_recursion_build
@@ -1626,6 +1628,29 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 DEPENDS e2e_hacc_recursion_build
                 SKIP_RETURN_CODE 77
                 PASS_REGULAR_EXPRESSION "recursion OK")
+
+            # 形态：**递归必须真的是 call**（不是「有 .func 声明」就够）。
+            # 端到端固定 -O2（C27），而 `n + rec(n-1)` 这种算术递推会被 LLVM
+            # 闭式化成 n(n+1)/2 —— 那时数值断言照样全绿，用例却完全没测到递归
+            # （实测：把栈设回 1 KiB 仍然通过）。所以递归体带运行时数据依赖，
+            # 这里再把 PTX 里的 `call.uni` 锁住。
+            set(_recursion_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_recursion.cil")
+            set(_recursion_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_recursion.ptx")
+            add_test(NAME golden_frontend_recursion
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_recursion_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/recursion.cu")
+            add_test(NAME golden_device_il_to_ptx_recursion
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_recursion_ptx}" "${_recursion_cil}")
+            set_tests_properties(golden_device_il_to_ptx_recursion PROPERTIES
+                DEPENDS golden_frontend_recursion)
+            add_test(NAME golden_device_il_to_ptx_recursion_call
+                COMMAND sh -c "grep -qF '.func' \"$1\" && grep -qF 'call.uni' \"$1\""
+                        _ "${_recursion_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_recursion_call PROPERTIES
+                DEPENDS golden_device_il_to_ptx_recursion)
         endif()
 
         # M4.1 e2e：__device__ 设备全局编译 + 运行 + 结果校验（g_counter == 105）。

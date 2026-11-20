@@ -21,15 +21,16 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **303/303**、零 SKIP（2026-11-14 本机实测：`ctest -N` = 303；`make check` 的绿
+> `make check` **306/306**、零 SKIP（2026-11-14 本机实测：`ctest -N` = 306；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
 > **测试计数口径（2026-11-14 订正，别再改乱）**：下方各 C 条目里的绝对数记的是**当时**的
 > 注册数。历史上做过一次机械替换，把多个条目的绝对数统一改成同一个值，于是出现
 > 「`302/302`（269 → 274，+5）」这种自相矛盾。已按每条自带的 `a → b` **增量链**还原：
-> 269→274→275→280→281→286→291→296→**301**（C32）→**302**（C34）→**303**（L7），
-> 与 `ctest -N` 实测 303 一致。**绝对数以本条为准**，条目里的增量保留原样。
+> 269→274→275→280→281→286→291→296→**301**（C32）→**302**（C34）→**303**（L7）→
+> **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收），与 `ctest -N` 实测 306 一致。
+> **绝对数以本条为准**，条目里的增量保留原样。
 
 ---
 
@@ -348,13 +349,19 @@
         sm_89 的硬件调用栈可执行），浅递归结果正确。**不做前端拦截** —— 递归合法，
         拦掉等于禁掉有效用法，而且静态也判不准运行期深度。
       - 真正的限制是**深度**：默认 per-thread 调用栈 1 KiB → 约 30 层（实测 n=30 对、
-        n=50 起失败），超出后 `coolDeviceSynchronize` 返回 999 且**结果静默保持初值**。
-        详见 [known-issues KI-4](known-issues.md)；回归用例
+        n=50 起失败），超出后**结果保持初值**（R2 补错误码后实测返回 `700` IllegalAddress，
+        早先记的 999 是 `Unknown`）。详见 [known-issues KI-4](known-issues.md)；回归用例
         `tests/golden/e2e/recursion.cu`。
+        **✅ 2026-11-14：已有正面解法** —— coolrt 封装了 `coolDeviceSetLimit(coolLimitStackSize, n)`，
+        用例里调到 64 KiB 后 n=50 算对（已做成该用例的第 2 步）。
+        **踩过的坑**：C27 接入 -O2 后，原用例的 `n + rec(n-1)` 被 LLVM 闭式化成
+        `n(n+1)/2`，**数值全绿但根本没在测递归**（把栈设回 1 KiB 也照样通过）；
+        现已改为每层读全局内存，并加形态断言 `golden_device_il_to_ptx_recursion_call`
+        锁住 `call.uni`。
       **已完成（C11 前半）**：`&&` / `||`（含短路）与指针复合赋值 `p += i` / `p -= i`，
       见 CHANGELOG 与 `tests/golden/e2e/logical_ptr.cu`。
-      **剩余**：内联优化、`stmk_range_based_for` / `stmk_asm` / `stmk_coroutine`，
-      以及（若要排期）coolrt 封装 `coolDeviceSetLimit` 以便调大调用栈。
+      **剩余**：内联优化、`stmk_range_based_for` / `stmk_asm` / `stmk_coroutine`。
+      ~~coolrt 封装 `coolDeviceSetLimit` 以便调大调用栈~~ —— ✅ **已完成**（2026-11-14）。
 - [x] **C12 MMA（Tensor Core）—— A1/A2/A4/A5 全部完成，ADR 0008 已批准**：方案见工作区根下
       `agent_space/mma-support-plan.md`（**不在仓库内、不提交**）；A0 spike 已通过
       （sm_89 上 `wmma.mma.sync` 可编可汇编）。
