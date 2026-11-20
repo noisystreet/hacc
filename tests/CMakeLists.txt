@@ -1721,6 +1721,39 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_incdec_ptx}")
             set_tests_properties(golden_device_il_to_ptx_incrdecr_arith PROPERTIES
                 DEPENDS golden_device_il_to_ptx_incrdecr)
+
+            # C35 S-1：二维数组下标（原本是真 bug —— base 取成了数组**值**）。
+            # 数值侧覆盖：共享内存二维数组逐点读写、局部二维数组、部分下标当指针（row = A[1]）、
+            # 行退化后的指针算术（*(A[2] + 1)）。下标都掺 threadIdx.x，避免常量折叠。
+            set(_array2d_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_array_2d_run")
+            add_test(NAME e2e_hacc_array_2d_build
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/array_2d.cu"
+                        -o "${_array2d_exe}")
+            add_test(NAME e2e_hacc_array_2d_run COMMAND "${_array2d_exe}")
+            set_tests_properties(e2e_hacc_array_2d_run PROPERTIES
+                DEPENDS e2e_hacc_array_2d_build
+                SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "array2d OK")
+
+            # 形态：二维数组必须真的走共享内存（`st.shared` 与 `ld.shared` 都要命中），
+            # 而不是被静默下沉到 local / 全局。
+            set(_array2d_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_array_2d.cil")
+            set(_array2d_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_array_2d.ptx")
+            add_test(NAME golden_frontend_array_2d
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_array2d_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/array_2d.cu")
+            add_test(NAME golden_device_il_to_ptx_array_2d
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_array2d_ptx}" "${_array2d_cil}")
+            set_tests_properties(golden_device_il_to_ptx_array_2d PROPERTIES
+                DEPENDS golden_frontend_array_2d)
+            add_test(NAME golden_device_il_to_ptx_array_2d_shared
+                COMMAND sh -c "grep -qF 'st.shared' \"$1\" && grep -qF 'ld.shared' \"$1\""
+                        _ "${_array2d_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_array_2d_shared PROPERTIES
+                DEPENDS golden_device_il_to_ptx_array_2d)
         endif()
 
         # M4.1 e2e：__device__ 设备全局编译 + 运行 + 结果校验（g_counter == 105）。

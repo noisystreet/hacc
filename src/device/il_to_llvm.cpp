@@ -1420,13 +1420,25 @@ llvm::Value* translate_subscript(an_expr_node_ptr expr, KernelContext& kc) {
     if (base == nullptr || idx_expr == nullptr) {
         fail("数组下标缺少操作数");
     }
-    llvm::Value* base_ptr = translate_expr(base, kc);
+    /*
+     * base 的取法**取决于它的类型**（C35 S-1，真 bug 的根因就在这）：
+     *   - **数组**（`A`、`A[1]`、局部/共享/全局数组）：要的是**地址**。旧实现走
+     *     translate_expr，而数组下标的右值路径会 CreateLoad 出 `[4 x float]` 这个
+     *     **数组值**，再当 GEP 的 base 用 → `base of getelementptr must be a pointer`，
+     *     错误信息完全指向 LLVM 内部，用户看不懂，只能把二维数组一维化绕开。
+     *   - **指针**（`p[i]` 里的 `p`）：要的是**指针值**，不能取 p 自己的地址。
+     */
+    a_type_ptr base_type = skip_typerefs(base->type);
+    const bool base_is_array = (base_type != nullptr && base_type->kind == tk_array);
+    llvm::Value* base_ptr =
+        base_is_array ? translate_expr_address(base, kc) : translate_expr(base, kc);
     llvm::Value* idx = translate_expr(idx_expr, kc);
     // 索引统一为 i64（GEP 索引类型）。
     if (idx->getType() != kc.builder.getInt64Ty()) {
         idx = kc.builder.CreateIntCast(idx, kc.builder.getInt64Ty(), /*isSigned=*/true);
     }
     // 元素类型：从下标表达式的结果类型取（eok_subscript 的 type 即元素类型）。
+    // 多维数组时它就是这个下标的「行类型」（`float[4]` → `[4 x float]`），GEP 会据此缩放。
     llvm::Type* elem_ty = map_type(expr->type, kc.ctx);
     return kc.builder.CreateGEP(elem_ty, base_ptr, idx);
 }
@@ -2947,6 +2959,14 @@ llvm::Value* op_array_to_pointer(an_expr_operator_kind /*op*/, an_expr_node_ptr 
 llvm::Value* op_subscript(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
     // 下标表达式作为 rvalue：取元素地址后 load。
     llvm::Value* elem_addr = translate_subscript(expr, kc);
+    // 部分下标（多维数组的第一维，如 `A[1]`）结果类型仍是**数组**：C 里数组不能当值用，
+    // 它的 rvalue 语义就是「退化成首元素地址」（与 eok_array_to_pointer 一致）。
+    // 这里若去 load 整个 `[4 x float]`，下一维下标就会把这个数组值当 GEP base 用 → 非法 IR
+    // （C35 S-1 的真 bug）。所以按数组退化处理，直接给地址。
+    a_type_ptr result_type = skip_typerefs(expr->type);
+    if (result_type != nullptr && result_type->kind == tk_array) {
+        return elem_addr;
+    }
     return kc.builder.CreateLoad(map_type(expr->type, kc.ctx), elem_addr);
 }
 

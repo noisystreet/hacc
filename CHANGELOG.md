@@ -6,6 +6,30 @@
 
 ### Added
 
+- **二维 / 多维数组下标（C35 S-1，修的是真 bug 而非子集限制）**：`__shared__ float A[4][4]`
+  的 `A[i][j]` 此前**编译期就炸**：`error: base of getelementptr must be a pointer`
+  （IR 是 `getelementptr [4 x float], [4 x float] %4`）。coblas 的 sgemm/hgemm 至今靠
+  「一维化 + 手算下标」绕开，就是被这条挡的。
+
+  **根因有两处，都在下标翻译里**：
+  1. GEP 的 base 直接用 `translate_expr` 取 —— 而 base 若是**数组**（`A` 或 `A[1]`），
+     这条路径会把它当 rvalue load 出来，得到一整段 `[4 x float]` **值**，再当 GEP base 用。
+     现在按 base 的类型分叉：**数组取地址**（`translate_expr_address`）、**指针取值**。
+  2. 部分下标（`A[1]`，结果类型仍是数组）在右值路径上也被 load 成数组值。C 里数组不能
+     当值用，它的 rvalue 语义就是「退化成首元素地址」——已按此处理，与 `eok_array_to_pointer` 一致。
+
+  用例 `tests/golden/e2e/array_2d.cu`：共享内存二维数组逐点读写、局部二维数组、
+  部分下标当指针（`const int* row = A[1]`）、行退化后的指针算术（`*(A[2] + 1)`）。
+  **下标一律掺 `threadIdx.x`**，否则常量折叠会把 `[1][2]` 折成基址、`+24` 都看不到，
+  用例就白测了（第一版探针正是如此）。形态断言 `..._array_2d_shared` 要求
+  `st.shared` 与 `ld.shared` 同时命中（证明真的走共享内存）。`make check` **316 → 321**。
+
+  **反向验证**：把 GEP 索引注入成常量 0 → 数值档 8 条同时变红
+  （`out[1] got=0 want=12` …），且 `st.shared` 消失导致形态档也红 —— 双档都有效。
+
+  **连带**：`agent_space/coblas-hacc-gaps.md` 里「`__shared__` 数组不能用二维下标」
+  这条约束已作废（标注为已修）；coblas 内核要不要改回二维写法属其自身的可选优化。
+
 - **自增/自减四种形态（C35 S-3）**：`++x` `--x` `x++` `x--`。IL 里是**四个不同节点**
   `eok_pre_incr` / `eok_pre_decr` / `eok_post_incr` / `eok_post_decr`（实测 dump），
   都是单操作数左值。**注意后置此前也不支持**，不是只有前置缺。
