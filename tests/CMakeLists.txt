@@ -397,7 +397,7 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}" "15")
+                        "${HACC_COOLRUNTIME_INCLUDE}" "16")
             add_test(NAME diag_position_bad_shared
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
                         "$<TARGET_FILE:hacc>"
@@ -406,13 +406,13 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             # C25：诊断必须说出**具体是哪个运算符**，而不是笼统一句「不支持的运算符」。
             # 正则要求运算符名带引号出现，正好锁住「有名字」这件事；
             # 若将来退化成不带名字的旧文案，这条会立刻变红。
-            # 样本与 diag_position_bad_op 共用 diag_bad_op.cu（当前是前置自增 `pre ++`）——
+            # 样本与 diag_position_bad_op 共用 diag_bad_op.cu（当前是逗号运算符 `,`）——
             # 换样本时这里与上面的期望行号要一起改。
             add_test(NAME diag_operator_named
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_fail.sh"
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \"pre \\+\\+\"")
+                        "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \",\"")
         endif()
 
         # P6 R5：向量构造 make_*（聚合值返回 → insertvalue 链，不是函数调用）。
@@ -1687,6 +1687,40 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_ternary_ptx}")
             set_tests_properties(golden_device_il_to_ptx_ternary_selp PROPERTIES
                 DEPENDS golden_device_il_to_ptx_ternary)
+
+            # C35 S-3：自增/自减四种形态（eok_pre_incr / _decr / post_incr / _decr）。
+            # 数值侧锁「前置=新值 / 后置=旧值」+ 指针元素步进 + 带副作用的左值只求值一次。
+            # 注意数值都依赖内核参数 n，不用字面量 —— 否则会被常量折叠（AGENTS ④ 的老坑，
+            # 实测用字面量时 add.f32 直接归零）。
+            set(_incdec_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_incrdecr_run")
+            add_test(NAME e2e_hacc_incrdecr_build
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/incrdecr.cu"
+                        -o "${_incdec_exe}")
+            add_test(NAME e2e_hacc_incrdecr_run COMMAND "${_incdec_exe}")
+            set_tests_properties(e2e_hacc_incrdecr_run PROPERTIES
+                DEPENDS e2e_hacc_incrdecr_build
+                SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "incrdecr OK")
+
+            # 形态：整数与浮点两条路径都必须真的发出加法（PTX 浮点加法是 `add.rn.f32`，
+            # 不带 `.rn` 的写法 grep 不到 —— 这条踩过一次）。
+            set(_incdec_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_incrdecr.cil")
+            set(_incdec_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_incrdecr.ptx")
+            add_test(NAME golden_frontend_incrdecr
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_incdec_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/incrdecr.cu")
+            add_test(NAME golden_device_il_to_ptx_incrdecr
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_incdec_ptx}" "${_incdec_cil}")
+            set_tests_properties(golden_device_il_to_ptx_incrdecr PROPERTIES
+                DEPENDS golden_frontend_incrdecr)
+            add_test(NAME golden_device_il_to_ptx_incrdecr_arith
+                COMMAND sh -c "grep -qF 'add.s32' \"$1\" && grep -qF 'add.rn.f32' \"$1\""
+                        _ "${_incdec_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_incrdecr_arith PROPERTIES
+                DEPENDS golden_device_il_to_ptx_incrdecr)
         endif()
 
         # M4.1 e2e：__device__ 设备全局编译 + 运行 + 结果校验（g_counter == 105）。

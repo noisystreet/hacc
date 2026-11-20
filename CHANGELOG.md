@@ -6,6 +6,29 @@
 
 ### Added
 
+- **自增/自减四种形态（C35 S-3）**：`++x` `--x` `x++` `x--`。IL 里是**四个不同节点**
+  `eok_pre_incr` / `eok_pre_decr` / `eok_post_incr` / `eok_post_decr`（实测 dump），
+  都是单操作数左值。**注意后置此前也不支持**，不是只有前置缺。
+
+  语义按 C：左值地址**只求值一次**；结果值**前置 = 新值、后置 = 旧值**（最容易写反的地方）；
+  步长按类型 —— 整数 `±1`、浮点 `±1.0`（PTX `add.rn.f32`）、指针 `±1` 个**元素**（GEP 缩放，
+  不是 ±1 字节）。
+
+  用例 `tests/golden/e2e/incrdecr.cu`：四种形态 × int/float/pointer，外加
+  `a[j++] = 5` 证明带副作用的左值不会算两遍。**数值全部来自内核参数**，不用字面量 ——
+  第一版用字面量时 `add.f32` 被常量折叠成 0，形态断言成了空转（AGENTS ④ 的老坑，又踩一次）。
+
+  形态断言 `golden_device_il_to_ptx_incrdecr_arith` 要求 `add.s32` 与 **`add.rn.f32`** 同时命中
+  （PTX 浮点加法带 `.rn`，按 `add.f32` 搜会搜不到）。`make check` **311 → 316**。
+
+  **反向验证**：把 `return is_post ? old : next;` 改成 `return next;` →
+  `incrdecr FAILED: int[0] got=8 want=7` / `int[3] got=8 want=9` /
+  `a[j++]=5 之后 a[0]=0`（j++ 求值成 1，写到了 a[1]）/ `float got=8.00`。
+  **形态断言此时仍绿** —— 它只证明「加法存在」，取旧值/新值只能靠数值侧。
+
+  **顺带**：`diag_bad_op.cu` 的样本从 `++x` 换成逗号运算符 `,`（实测仍报
+  `不支持的运算符 ","`），并同步期望行号（15 → 16）与正则。
+
 - **三目运算符 `?:`（C35 S-2）**：IL 里是 `eok_question`（**不是** `eok_conditional`），
   operands 是**三节点链** `cond → then → else`，且节点自身的 `operation.type_kind` 是
   `tk_unknown` —— 结果类型只能取 `expr->type`。

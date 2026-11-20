@@ -803,6 +803,54 @@ llvm::Value* emit_pointer_step(an_expr_operator_kind op, a_type_ptr ptr_type, ll
     return kc.builder.CreateGEP(elem_ty, ptr_val, idx_val);
 }
 
+// 算 `old ± 1`：步长按类型 —— 整数 ±1、浮点 ±1.0、指针 ±1 个**元素**（GEP 缩放）。
+// 抽成小函数是为了让 translate_incr_decr 不顶 CCN 门限（拆前 12，门限 10）。
+llvm::Value* emit_incr_decr_step(bool is_incr, a_type_ptr target_type, llvm::Type* ty,
+                                 llvm::Value* old, KernelContext& kc) {
+    if (target_type != nullptr && skip_typerefs(target_type)->kind == tk_pointer) {
+        return emit_pointer_step(is_incr ? eok_padd : eok_psubtract, target_type, old,
+                                 kc.builder.getInt64(1), kc);
+    }
+    if (ty->isFloatingPointTy()) {
+        llvm::Value* one = llvm::ConstantFP::get(ty, 1.0);
+        return is_incr ? kc.builder.CreateFAdd(old, one) : kc.builder.CreateFSub(old, one);
+    }
+    if (ty->isIntegerTy()) {
+        llvm::Value* one = llvm::ConstantInt::get(ty, 1);
+        return is_incr ? kc.builder.CreateAdd(old, one) : kc.builder.CreateSub(old, one);
+    }
+    fail("自增/自减只支持整数 / 浮点 / 指针类型的左值");
+}
+
+// 一元自增/自减（`++x` `--x` `x++` `x--`，C35 S-3）。
+//
+// IL 里是**四个不同节点**：eok_pre_incr / eok_pre_decr / eok_post_incr / eok_post_decr，
+// 都是单操作数（左值）、`is_lvalue: TRUE`、`returns_lvalue_instead_of_usual_rvalue: TRUE`
+// （实测 dump 见 build/spike_gaps/s3_il.*）。注意**后置此前也不支持**，不是只有前置缺。
+//
+// 语义按 C 走：
+//   - 左值地址**只求值一次**（`a[i++]` 这类带副作用的地址不能算两遍）；
+//   - 结果值：**前置 = 新值，后置 = 旧值**（这是最容易写反的地方）；
+//   - 步长按类型：整数 ±1、浮点 ±1.0、指针 ±1 个**元素**（GEP 缩放，不是 ±1 字节）。
+llvm::Value* translate_incr_decr(an_expr_operator_kind op, an_expr_node_ptr expr,
+                                 KernelContext& kc) {
+    const bool is_incr = (op == eok_pre_incr || op == eok_post_incr);
+    const bool is_post = (op == eok_post_incr || op == eok_post_decr);
+    an_expr_node_ptr target = expr->variant.operation.operands;
+    if (target == nullptr) {
+        fail("自增/自减缺少操作数");
+    }
+
+    llvm::Value* addr = translate_expr_address(target, kc);
+    llvm::Type* ty = map_type(target->type, kc.ctx);
+    llvm::Value* old = kc.builder.CreateLoad(ty, addr);
+
+    llvm::Value* next = emit_incr_decr_step(is_incr, target->type, ty, old, kc);
+
+    kc.builder.CreateStore(next, addr);
+    return is_post ? old : next;
+}
+
 // 指针算术（p + i / p - i）：用 GEP 按 pointee 类型步进。
 // 指针操作数取 ptr 值，整数操作数转 i64 作索引；减法取负索引。
 // 仅支持「指针 ± 整数」（不支持指针 - 指针，M2.4 范围）。
@@ -2571,6 +2619,7 @@ enum class OpClass {
     Bitwise,
     Logical,
     Conditional,
+    IncDec,
     Cast,
     Unary,
     DotField,
@@ -2776,6 +2825,10 @@ bool is_call_operator(an_expr_operator_kind op) {
 bool is_conditional_operator(an_expr_operator_kind op) {
     return op == eok_question;
 }
+// 自增/自减：前置与后置是**四个不同节点**，前后置的返回值语义不同（见 translate_incr_decr）。
+bool is_incr_decr_operator(an_expr_operator_kind op) {
+    return op == eok_pre_incr || op == eok_pre_decr || op == eok_post_incr || op == eok_post_decr;
+}
 bool is_array_to_pointer_operator(an_expr_operator_kind op) {
     return op == eok_array_to_pointer;
 }
@@ -2800,6 +2853,7 @@ constexpr OperatorClassRule kOperatorClasses[] = {
     {is_bitwise_operator, OpClass::Bitwise},
     {is_logical_operator, OpClass::Logical},
     {is_conditional_operator, OpClass::Conditional},
+    {is_incr_decr_operator, OpClass::IncDec},
     {is_cast_operator, OpClass::Cast},
     {is_unary_operator, OpClass::Unary},
     {is_dot_field_operator, OpClass::DotField},
@@ -2841,6 +2895,9 @@ llvm::Value* op_logical(an_expr_operator_kind op, an_expr_node_ptr expr, KernelC
 llvm::Value* op_conditional(an_expr_operator_kind /*op*/, an_expr_node_ptr expr,
                             KernelContext& kc) {
     return translate_conditional(expr, kc);
+}
+llvm::Value* op_incdec(an_expr_operator_kind op, an_expr_node_ptr expr, KernelContext& kc) {
+    return translate_incr_decr(op, expr, kc);
 }
 llvm::Value* op_cast(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
     return translate_cast(expr, kc);
@@ -2899,17 +2956,12 @@ struct OperationEntry {
 };
 
 constexpr OperationEntry kOperationTable[] = {
-    {OpClass::Assign, op_assign},
-    {OpClass::Arith, op_arith},
-    {OpClass::Compare, op_compare},
-    {OpClass::Bitwise, op_bitwise},
-    {OpClass::Logical, op_logical},
-    {OpClass::Conditional, op_conditional},
-    {OpClass::Cast, op_cast},
-    {OpClass::Unary, op_unary},
-    {OpClass::DotField, op_dot_field},
-    {OpClass::Call, op_call},
-    {OpClass::ArrayToPointer, op_array_to_pointer},
+    {OpClass::Assign, op_assign},       {OpClass::Arith, op_arith},
+    {OpClass::Compare, op_compare},     {OpClass::Bitwise, op_bitwise},
+    {OpClass::Logical, op_logical},     {OpClass::Conditional, op_conditional},
+    {OpClass::IncDec, op_incdec},       {OpClass::Cast, op_cast},
+    {OpClass::Unary, op_unary},         {OpClass::DotField, op_dot_field},
+    {OpClass::Call, op_call},           {OpClass::ArrayToPointer, op_array_to_pointer},
     {OpClass::Subscript, op_subscript},
 };
 
