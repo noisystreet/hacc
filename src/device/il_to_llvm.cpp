@@ -678,6 +678,25 @@ an_expr_node_ptr binary_operands(an_expr_node_ptr operands, const char* what) {
     return a;
 }
 
+// 取三目运算符的三个操作数（cond → then → else）；少于 3 个或多于 3 个都报错。
+//
+// EDG 把 `?:` 保留为独立节点 `eok_question`，operands 是**三节点链**
+// （实测 dump：`cond -> then -> else -> NULL`，见 build/spike_gaps/ 的 C35 探针）。
+// 另一个坑：该节点自身的 `operation.type_kind` 是 **tk_unknown**，
+// 结果类型只能取 `expr->type`。
+an_expr_node_ptr ternary_operands(an_expr_node_ptr operands) {
+    an_expr_node_ptr cond = operands;
+    an_expr_node_ptr then_expr = (cond != nullptr) ? cond->next : nullptr;
+    an_expr_node_ptr else_expr = (then_expr != nullptr) ? then_expr->next : nullptr;
+    if (cond == nullptr || then_expr == nullptr || else_expr == nullptr) {
+        fail("三目运算符 ?: 的操作数不足 3 个");
+    }
+    if (else_expr->next != nullptr) {
+        fail("三目运算符 ?: 的操作数多于 3 个（IL 形态可能已变，先 dump IL 再改）");
+    }
+    return cond;
+}
+
 // 赋值：operands: [lhs, rhs]；lhs 是左值。
 //
 // 复合赋值（a op= b）也走这里：它等价于 a = a op b，但**左值地址只求值一次**
@@ -1037,6 +1056,56 @@ llvm::Value* translate_logical(an_expr_operator_kind op, an_expr_node_ptr expr, 
     // 结果在 IL 里是 bool（tk_integer + bool_type），map_type 得 i8，需扩回。
     llvm::Type* dst = map_type(expr->type, kc.ctx);
     return phi->getType() == dst ? phi : kc.builder.CreateZExt(phi, dst);
+}
+
+// 三目运算符 a ? b : c（IL: eok_question）。
+//
+// **必须短路**：只求值被选中的那个分支 —— `p ? f() : g()` 里未选中分支的副作用
+// （函数调用、原子操作、自增）不能发生。所以走 br + phi 而不是 select：
+// select 的两个操作数**都已求值**，用在这里语义就错了（常规代码 O2 之后自然会退化成 select）。
+//
+//   cond.end : cond br  cond ? then_bb : else_bb
+//   then_bb  : 求 b，br merge        else_bb : 求 c，br merge
+//   merge_bb : phi [b, then_end], [c, else_end]
+//
+// 与 translate_logical 同一个坑：分支表达式里若再嵌短路/三目，插入点会移动，
+// 因此「分支结束块」必须现取 GetInsertBlock()，不能写死预建的 then_bb/else_bb。
+//
+// 两分支的值都必须已经是结果类型：EDG 会插入常用的算术转换，类型理应一致。
+// 不一致说明 IL 形态与预期不同 —— **宁可 fail loud 也不静默按错宽度/符号解释**。
+llvm::Value* translate_conditional(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr cond_expr = ternary_operands(expr->variant.operation.operands);
+    an_expr_node_ptr then_expr = cond_expr->next;
+    an_expr_node_ptr else_expr = then_expr->next;
+
+    llvm::Function* fn = kc.builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock* then_bb = llvm::BasicBlock::Create(kc.ctx, "cond.then", fn);
+    llvm::BasicBlock* else_bb = llvm::BasicBlock::Create(kc.ctx, "cond.else", fn);
+    llvm::BasicBlock* merge_bb = llvm::BasicBlock::Create(kc.ctx, "cond.end", fn);
+
+    llvm::Value* cond = to_i1(translate_expr(cond_expr, kc), kc);
+    kc.builder.CreateCondBr(cond, then_bb, else_bb);
+
+    kc.builder.SetInsertPoint(then_bb);
+    llvm::Value* v_then = translate_expr(then_expr, kc);
+    llvm::BasicBlock* then_end = kc.builder.GetInsertBlock();
+    kc.builder.CreateBr(merge_bb);
+
+    kc.builder.SetInsertPoint(else_bb);
+    llvm::Value* v_else = translate_expr(else_expr, kc);
+    llvm::BasicBlock* else_end = kc.builder.GetInsertBlock();
+    kc.builder.CreateBr(merge_bb);
+
+    llvm::Type* dst = map_type(expr->type, kc.ctx);
+    if (v_then->getType() != dst || v_else->getType() != dst) {
+        fail("三目运算符 ?: 两分支的类型与结果类型不一致（遇到未收录的隐式转换，先 dump IL）");
+    }
+
+    kc.builder.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = kc.builder.CreatePHI(dst, 2);
+    phi->addIncoming(v_then, then_end);
+    phi->addIncoming(v_else, else_end);
+    return phi;
 }
 
 // 一元运算：取负 / 取反 / 取址 / 解引用。
@@ -2501,6 +2570,7 @@ enum class OpClass {
     Compare,
     Bitwise,
     Logical,
+    Conditional,
     Cast,
     Unary,
     DotField,
@@ -2702,6 +2772,10 @@ bool is_dot_field_operator(an_expr_operator_kind op) {
 bool is_call_operator(an_expr_operator_kind op) {
     return op == eok_call;
 }
+// 三目运算符 `?:`（EDG 记为 eok_question，**不是** eok_conditional）。
+bool is_conditional_operator(an_expr_operator_kind op) {
+    return op == eok_question;
+}
 bool is_array_to_pointer_operator(an_expr_operator_kind op) {
     return op == eok_array_to_pointer;
 }
@@ -2725,6 +2799,7 @@ constexpr OperatorClassRule kOperatorClasses[] = {
     {is_compare_operator, OpClass::Compare},
     {is_bitwise_operator, OpClass::Bitwise},
     {is_logical_operator, OpClass::Logical},
+    {is_conditional_operator, OpClass::Conditional},
     {is_cast_operator, OpClass::Cast},
     {is_unary_operator, OpClass::Unary},
     {is_dot_field_operator, OpClass::DotField},
@@ -2762,6 +2837,10 @@ llvm::Value* op_bitwise(an_expr_operator_kind op, an_expr_node_ptr expr, KernelC
 }
 llvm::Value* op_logical(an_expr_operator_kind op, an_expr_node_ptr expr, KernelContext& kc) {
     return translate_logical(op, expr, kc);
+}
+llvm::Value* op_conditional(an_expr_operator_kind /*op*/, an_expr_node_ptr expr,
+                            KernelContext& kc) {
+    return translate_conditional(expr, kc);
 }
 llvm::Value* op_cast(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
     return translate_cast(expr, kc);
@@ -2820,11 +2899,17 @@ struct OperationEntry {
 };
 
 constexpr OperationEntry kOperationTable[] = {
-    {OpClass::Assign, op_assign},       {OpClass::Arith, op_arith},
-    {OpClass::Compare, op_compare},     {OpClass::Bitwise, op_bitwise},
-    {OpClass::Logical, op_logical},     {OpClass::Cast, op_cast},
-    {OpClass::Unary, op_unary},         {OpClass::DotField, op_dot_field},
-    {OpClass::Call, op_call},           {OpClass::ArrayToPointer, op_array_to_pointer},
+    {OpClass::Assign, op_assign},
+    {OpClass::Arith, op_arith},
+    {OpClass::Compare, op_compare},
+    {OpClass::Bitwise, op_bitwise},
+    {OpClass::Logical, op_logical},
+    {OpClass::Conditional, op_conditional},
+    {OpClass::Cast, op_cast},
+    {OpClass::Unary, op_unary},
+    {OpClass::DotField, op_dot_field},
+    {OpClass::Call, op_call},
+    {OpClass::ArrayToPointer, op_array_to_pointer},
     {OpClass::Subscript, op_subscript},
 };
 

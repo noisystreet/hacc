@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+### Added
+
+- **三目运算符 `?:`（C35 S-2）**：IL 里是 `eok_question`（**不是** `eok_conditional`），
+  operands 是**三节点链** `cond → then → else`，且节点自身的 `operation.type_kind` 是
+  `tk_unknown` —— 结果类型只能取 `expr->type`。
+
+  **必须短路**：`p ? f() : g()` 只执行被选中的分支，所以翻成 `br` + `phi` 而不是 `select`
+  （后者两个操作数都已求值，副作用会无条件发生）。与 `&&`/`||` 同一个坑：分支里若再嵌
+  短路或三目，插入点会移动，因此「分支结束块」必须现取 `GetInsertBlock()`。
+
+  两分支的类型必须已等于结果类型（EDG 会插入常用算术转换）；不一致时 **fail loud**，
+  不按猜测的宽度/符号静默转换。
+
+  用例 `tests/golden/e2e/ternary.cu`：正负两方向 + 嵌套三目 + float 分支 + 指针分支，
+  并用带副作用的设备函数证明**短路**；形态断言 `golden_device_il_to_ptx_ternary_selp`
+  要求 PTX 里出现 `selp`（O2 会把常规三目折成谓词指令，`bra`/`call.uni` 都不该断言）。
+  `make check` **306 → 311**。
+
+  **反向验证**：把翻译改成「两分支都求值 + select」→ `e2e_hacc_ternary_run` 立刻变红，
+  报 `短路失效 then=1 else=1 want then=1 else=0`（注意形态断言此时仍绿 —— 它不管短路，
+  短路只由数值侧守住；这也是必须两档并存的原因）。
+
+  **顺带**：`diag_bad_op.cu` 原来拿 `?:` 当「不支持的运算符」样本，实现后该负向用例翻绿，
+  已换成前置自增 `++x`（C35 S-3，仍未实现），并同步 `diag_position_bad_op` 的期望行号
+  与 `diag_operator_named` 的正则。
+
 ### Fixed
 
 - **`--emit=module` 不再在构建目录留下 `<stem>.ptx`**。module 模式内部会先产 PTX

@@ -397,20 +397,22 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}" "10")
+                        "${HACC_COOLRUNTIME_INCLUDE}" "15")
             add_test(NAME diag_position_bad_shared
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_shared.cu"
                         "${HACC_COOLRUNTIME_INCLUDE}" "6")
             # C25：诊断必须说出**具体是哪个运算符**，而不是笼统一句「不支持的运算符」。
-            # 正则要求运算符名带引号出现（`"?"`），正好锁住「有名字」这件事；
+            # 正则要求运算符名带引号出现，正好锁住「有名字」这件事；
             # 若将来退化成不带名字的旧文案，这条会立刻变红。
+            # 样本与 diag_position_bad_op 共用 diag_bad_op.cu（当前是前置自增 `pre ++`）——
+            # 换样本时这里与上面的期望行号要一起改。
             add_test(NAME diag_operator_named
                 COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_fail.sh"
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
-                        "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \"\\?\"")
+                        "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \"pre \\+\\+\"")
         endif()
 
         # P6 R5：向量构造 make_*（聚合值返回 → insertvalue 链，不是函数调用）。
@@ -1651,6 +1653,40 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_recursion_ptx}")
             set_tests_properties(golden_device_il_to_ptx_recursion_call PROPERTIES
                 DEPENDS golden_device_il_to_ptx_recursion)
+
+            # C35 S-2：三目运算符 `?:`（IL: eok_question，operands 三节点链）。
+            # 数值用例覆盖正负两个方向 + 嵌套 + float + 指针分支，并用带副作用的
+            # 设备函数证明**短路**（未被选中的分支不得执行）。
+            set(_ternary_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_ternary_run")
+            add_test(NAME e2e_hacc_ternary_build
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/ternary.cu"
+                        -o "${_ternary_exe}")
+            add_test(NAME e2e_hacc_ternary_run COMMAND "${_ternary_exe}")
+            set_tests_properties(e2e_hacc_ternary_run PROPERTIES
+                DEPENDS e2e_hacc_ternary_build
+                SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "ternary OK")
+
+            # 形态：三目必须被翻成条件选择（PTX `selp`），而不是退化成别的通路。
+            # 注意 **不能** 断言 `bra`/`call.uni`：本例的 bump() 会被 O2 内联，
+            # 分支也会被折成谓词指令 —— 那是正常优化，短路语义由数值侧守住。
+            set(_ternary_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_ternary.cil")
+            set(_ternary_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_ternary.ptx")
+            add_test(NAME golden_frontend_ternary
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_ternary_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/ternary.cu")
+            add_test(NAME golden_device_il_to_ptx_ternary
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_ternary_ptx}" "${_ternary_cil}")
+            set_tests_properties(golden_device_il_to_ptx_ternary PROPERTIES
+                DEPENDS golden_frontend_ternary)
+            add_test(NAME golden_device_il_to_ptx_ternary_selp
+                COMMAND sh -c "grep -qF 'selp' \"$1\""
+                        _ "${_ternary_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_ternary_selp PROPERTIES
+                DEPENDS golden_device_il_to_ptx_ternary)
         endif()
 
         # M4.1 e2e：__device__ 设备全局编译 + 运行 + 结果校验（g_counter == 105）。

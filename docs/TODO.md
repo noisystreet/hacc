@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **306/306**、零 SKIP（2026-11-14 本机实测：`ctest -N` = 306；`make check` 的绿
+> `make check` **311/311**、零 SKIP（2026-11-14 本机实测：`ctest -N` = 311；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -29,7 +29,8 @@
 > 注册数。历史上做过一次机械替换，把多个条目的绝对数统一改成同一个值，于是出现
 > 「`302/302`（269 → 274，+5）」这种自相矛盾。已按每条自带的 `a → b` **增量链**还原：
 > 269→274→275→280→281→286→291→296→**301**（C32）→**302**（C34）→**303**（L7）→
-> **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收），与 `ctest -N` 实测 306 一致。
+> **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收）→ **311**（三目 S-2 的
+> e2e 两条 + frontend/PTX/形态三条），与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
 ---
@@ -1132,7 +1133,7 @@
       | # | 缺口 | 实测报错（hacc `bdb2fac`，2026-11-14） | 修法提示 | 优先级 |
       | --- | --- | --- | --- | --- |
       | **S-1** | **二维数组下标**（`__shared__ float A[4][4]; A[1][2] = ...`） | `error: base of getelementptr must be a pointer`，IR 是 `getelementptr [4 x float], [4 x float] %4` —— **这不是子集限制，是真 bug** | 逐层算地址：每个下标一次 GEP、指针逐次下钻；局部 / 全局 / 共享三条路径要一起看 | **P0** |
-      | **S-2** | **三目运算符 `?:`** | `不支持的运算符 "?"`（IL 里记作 `eok_conditional`） | `select`（两分支无副作用时）或 `br` + `phi`；**必须保短路** —— 只求值被选中的那个分支 | **P0** |
+      | **S-2** | ~~**三目运算符 `?:`**~~ ✅ **已完成（2026-11-14）** | 原报 `不支持的运算符 "?"`（IL 记作 `eok_question`，operands 三节点链）。已翻成 `br` + `phi`（**保短路**，不是 `select`）；用例 `ternary.cu` + 形态断言 `..._ternary_selp`；反向验证：改成 select 后 `短路失效 then=1 else=1` | 已落地 |
       | **S-3** | **前置 `++k` / `--k`** | `不支持的运算符 "pre ++"`（IL 里记作 `eok_pre_++`，与后置不同节点） | 「取地址 → load → ±1 → store」，再按前/后置决定表达式的值 | **P0** |
       | S-4 | **range-based `for`** | `不支持的语句 kind（… range-for、asm、coroutine 暂不支持）` | `stmk_range_based_for` = 一个 handler + `kStmtTable` 里一行，正好验证该扩展点（C11 已留此判断） | P1 |
 
