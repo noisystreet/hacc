@@ -353,7 +353,10 @@
         早先记的 999 是 `Unknown`）。详见 [known-issues KI-4](known-issues.md)；回归用例
         `tests/golden/e2e/recursion.cu`。
         **✅ 2026-11-14：已有正面解法** —— coolrt 封装了 `coolDeviceSetLimit(coolLimitStackSize, n)`，
-        用例里调到 64 KiB 后 n=50 算对（已做成该用例的第 2 步）。
+        用例里调到 64 KiB 后 n=50 算对（已做成该用例的第 2 步）。**新测的深度表**：
+        默认 1 KiB 过 30 层、不过 50 层；64 KiB 过 2000 层、不过 5000 层（约 30 层/KiB）。
+        **注意 sticky error**：一次溢出之后同进程内后续 launch 全失败，调大栈必须在
+        第一次溢出**之前**，`recursion.cu` 把 100000 那档放在最后是刻意的。
         **踩过的坑**：C27 接入 -O2 后，原用例的 `n + rec(n-1)` 被 LLVM 闭式化成
         `n(n+1)/2`，**数值全绿但根本没在测递归**（把栈设回 1 KiB 也照样通过）；
         现已改为每层读全局内存，并加形态断言 `golden_device_il_to_ptx_recursion_call`
