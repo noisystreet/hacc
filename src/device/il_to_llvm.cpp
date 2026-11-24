@@ -2210,6 +2210,10 @@ enum class IntBuiltinOp {
     Brev,     // llvm.bitreverse.i32   → brev.b32
     Clock,    // read.ptx.sreg.clock   → %clock
     Clock64,  // read.ptx.sreg.clock64 → %clock64
+    // C16 补遗（spike 结论见 docs/TODO.md C16）：
+    BytePerm,      // llvm.nvvm.prmt        → prmt.b32
+    FunnelShiftL,  // 内联汇编              → shf.l.wrap.b32
+    FunnelShiftR,  // 内联汇编              → shf.r.wrap.b32
 };
 
 struct IntBuiltinMapping {
@@ -2219,9 +2223,16 @@ struct IntBuiltinMapping {
 };
 
 constexpr IntBuiltinMapping kIntBuiltins[] = {
-    {"__popc", IntBuiltinOp::Popc, 1}, {"__clz", IntBuiltinOp::Clz, 1},
-    {"__ffs", IntBuiltinOp::Ffs, 1},   {"__brev", IntBuiltinOp::Brev, 1},
-    {"clock", IntBuiltinOp::Clock, 0}, {"clock64", IntBuiltinOp::Clock64, 0},
+    {"__popc", IntBuiltinOp::Popc, 1},
+    {"__clz", IntBuiltinOp::Clz, 1},
+    {"__ffs", IntBuiltinOp::Ffs, 1},
+    {"__brev", IntBuiltinOp::Brev, 1},
+    {"clock", IntBuiltinOp::Clock, 0},
+    {"clock64", IntBuiltinOp::Clock64, 0},
+    // C16 补遗：字节选择与漏斗移位（都是三实参）。
+    {"__byte_perm", IntBuiltinOp::BytePerm, 3},
+    {"__funnelshift_l", IntBuiltinOp::FunnelShiftL, 3},
+    {"__funnelshift_r", IntBuiltinOp::FunnelShiftR, 3},
 };
 
 const IntBuiltinMapping* find_int_builtin(const char* name) {
@@ -2270,10 +2281,38 @@ llvm::Value* emit_int_unary_builtin(IntBuiltinOp op, llvm::Value* x, KernelConte
     return nullptr;
 }
 
+// 漏斗移位（C16）：目标指令 `shf.{l,r}.wrap.b32` **没有能落到它的 intrinsic** ——
+// spike 实测 `llvm.fshl.i32` / `llvm.fshr.i32` 在 LLVM 19 的 NVPTX 后端被展开成
+// shl/shr/or 序列（材料 build/spike_c16/probe.ptx，6 条以上而不是 1 条），
+// 所以走内联汇编。这是全仓**第二处**内联汇编（第一处是 bar.red，C17），
+// 理由相同：目标指令存在、但没有 intrinsic。
+//
+// wrap 语义由 PTX 指令本身保证（`c` 操作数取低 5 位），与 CUDA 的 `__funnelshift_l/r`
+// 一致；clamp 版本（`_lc` / `_rc`）本仓不提供，见 coolrt 头的说明。
+llvm::Value* emit_funnel_shift(const char* asm_text, const std::vector<llvm::Value*>& args,
+                               KernelContext& kc) {
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::FunctionType* fn_ty = llvm::FunctionType::get(i32, {i32, i32, i32}, /*isVarArg=*/false);
+    llvm::InlineAsm* asm_callee =
+        llvm::InlineAsm::get(fn_ty, asm_text, "=r,r,r,r", /*hasSideEffects=*/false);
+    return kc.builder.CreateCall(fn_ty, asm_callee, {args[0], args[1], args[2]});
+}
+
 llvm::Value* emit_int_builtin(const IntBuiltinMapping& m, std::vector<llvm::Value*>& args,
                               KernelContext& kc) {
     llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
     switch (m.op) {
+        case IntBuiltinOp::BytePerm: {
+            // `llvm.nvvm.prmt(a, b, c)` 就是 `prmt.b32 d, a, b, c` 一一对应（spike 实测）。
+            llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+            llvm::Function* fn =
+                get_or_declare_intrinsic(module, "llvm.nvvm.prmt", i32, {i32, i32, i32});
+            return kc.builder.CreateCall(fn, {args[0], args[1], args[2]});
+        }
+        case IntBuiltinOp::FunnelShiftL:
+            return emit_funnel_shift("shf.l.wrap.b32 $0, $1, $2, $3;", args, kc);
+        case IntBuiltinOp::FunnelShiftR:
+            return emit_funnel_shift("shf.r.wrap.b32 $0, $1, $2, $3;", args, kc);
         case IntBuiltinOp::Clock: {
             llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
             llvm::Function* fn =
@@ -3345,7 +3384,8 @@ llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, Kernel
     fail(
         "不支持的函数调用（仅覆盖内建 __syncthreads/__threadfence*/atomic*/"
         "数学内建（sqrtf/fabsf/__fmaf_rn 等）/整数内建（__popc/__clz/__ffs/"
-        "__brev/clock/clock64）/__ldg/warp 原语（__shfl_down_sync/__ballot_sync）/"
+        "__brev/clock/clock64/__byte_perm/__funnelshift_l·r）/__ldg/warp 原语"
+        "（__shfl_down_sync/__ballot_sync）/"
         "cool_wmma_* 与同模块的 __device__ 函数）");
 }
 

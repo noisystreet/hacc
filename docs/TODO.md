@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **335/335**、零 SKIP（`ctest -N` 实测 = 335；`make check` 的绿
+> `make check` **340/340**、零 SKIP（`ctest -N` 实测 = 340；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -32,7 +32,9 @@
 > **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收）→ **311**（三目 S-2 的
 > e2e 两条 + frontend/PTX/形态三条）→ **316**（自增/自减 S-3 的五条）→ **321**（二维数组 S-1
 > 的五条）→ **331**（S-5 指针相减 5 条 + S-4 range-for 5 条）→ **335**（KI-3 红线 ②
-> 对齐诊断：位置 + 文案 + 正向防误报 + entry 形态，共 4 条），与 `ctest -N` 实测一致。
+> 对齐诊断：位置 + 文案 + 正向防误报 + entry 形态，共 4 条）→ **340**（C16 补遗：
+> `__byte_perm` / `__funnelshift_l·r` 的 e2e + frontend + PTX + 形态，共 5 条），
+> 与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
 ---
@@ -1197,7 +1199,7 @@
       | `__syncthreads_count` / `_and` / `_or` | ✅ **已完成**：`bar.red.*` 一条指令。**两个坑**：① LLVM 19 无 `llvm.nvvm.bar.red.*` intrinsic（生成未定义 call）→ 改用 `llvm::InlineAsm`（全仓唯一一处）；② `bar.red` 是**三个**操作数 `d, a, c`（中间是参与线程数，`0` = 取块大小），少一个只在 ptxas 阶段报 `Arguments mismatch`。用例 `sync_red.cu` | 无 | R7 |
       | `__ldg` **向量重载**（`float4` / `int4` / `uint4`） | ✅ **已完成**：hacc 侧**零改动**（load 宽度由 `expr->type` 决定），只加声明 + 用例。golden 追加 `ld.global.nc.v4` | 无 | A.4 |
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |
-      | `__byte_perm` / `__funnelshift_l`·`_r` | `prmt.b32` / `shf.l`·`shf.r` | 无 | R5 |
+      | ~~`__byte_perm` / `__funnelshift_l`·`_r`~~ | ✅ **已完成（2026-11-14）**：`__byte_perm` → `llvm.nvvm.prmt` → 单条 `prmt.b32`；`__funnelshift_l/_r` → **内联汇编** `shf.{l,r}.wrap.b32`（`llvm.fshl/fshr.i32` 在 LLVM 19 NVPTX **不落单指令**，实测展开成 shl/shr/or 序列 —— 材料 `build/spike_c16/probe*.ptx`）。用例 `byte_perm_funnel.cu` + 形态断言（三条指令 + 不得有 `.extern .func`）；反向验证两次：`wrap`→`clamp` 注入 → 数值红在 shift=32/33 且形态红；`prmt` 的 x/y 交换 → 数值红、形态仍绿 | 已落地 |
       | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
       | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | ✅ **已完成（C23）**：`make_*` 用 insertelement/insertvalue 直接构造聚合值（**不是函数调用**）；8 个类型已补进 coolrt 头 | **S3 ✅** 已兑现（值返回可翻译） | R5 / A.4 |
       | **`const` 聚合局部变量**（`const float3 v = ...`） | ✅ **已完成（C24）**：根因是 EDG 在成员访问上多插一个 `eok_class_rvalue_adjust`（恒等变换），左右值路径各加一条透传即可 | 无 | — |
@@ -1278,6 +1280,26 @@
 > 方法学留档：S1 的第一版探针**误判为全绿**（grep 命中的是 `.extern .func` 声明的函数名）。
 > 这与 C15 的 `__ldg`「数值全绿、形态已错」是同一类陷阱 —— **spike 自己也要形态判据**，
 > 不能只看「llc 退出码 0」。
+
+**C16 补遗 · `prmt` / funnel shift 形态**（`build/spike_c16/`，手写 `.ll` + `llc-19` + `ptxas`）
+
+| 目标 | LLVM 19 的路径 | 落到的 PTX |
+| --- | --- | --- |
+| `__byte_perm` | `llvm.nvvm.prmt(i32,i32,i32)`（**存在**，一一对应） | 单条 `prmt.b32` |
+| `__funnelshift_l` | `llvm.fshl.i32` **不落单指令** —— 展开成 `and/shl/shr/not/or` 五六条 | ❌ 只能内联汇编 → `shf.l.wrap.b32` |
+| `__funnelshift_r` | 同上（`llvm.fshr.i32`） | ❌ → `shf.r.wrap.b32` |
+
+三条结论：
+
+1. **`llvm.fshl/fshr` 不是「能用就行」**：它语义正确、也不产生外部调用，但 LLVM 19 的
+   NVPTX 后端没接到 `shf.*` 上（`probe.ptx` 里是一串移位拼出来的）。TODO 表格里写的
+   「`shf.l`/`shf.r`」只有走内联汇编才成立 —— 这是全仓**第二处**内联汇编（第一处 bar.red）。
+2. **wrap vs clamp 必须查文档、不能凭印象**：`__funnelshift_l/_r` 是 `shift & 31`（wrap），
+   `_lc`/`_rc` 才是 `min(shift,32)`（clamp）。依据是**本机 CUDA 头**
+   `/usr/local/cuda/include/sm_32_intrinsics.h` 的原文注释（离线可查）。e2e 用
+   shift ∈ {0,1,4,16,31,**32**,**33**} 把这条钉住：wrap 下 32/33 与 0/1 等价。
+3. **形态判据仍要带「不得出现 `.extern .func`」**（S1 的教训）：intrinsic 名字写错时
+   llc 只会静默生成外部调用。
 
 ---
 

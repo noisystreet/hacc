@@ -6,6 +6,32 @@
 
 ### Added
 
+- **字节选择与漏斗移位（C16 补遗）：`__byte_perm` / `__funnelshift_l` / `__funnelshift_r`**。
+  三条都映射到**单条 PTX 指令**，跨仓同轮落地（coolrt 只加声明，纯头文件改动）。
+
+  **spike 先行的收获（材料 `build/spike_c16/`）**：
+  - `__byte_perm` → `llvm.nvvm.prmt(i32,i32,i32)` 存在且一一对应 → `prmt.b32`；
+  - `__funnelshift_l/_r` → `llvm.fshl.i32` / `llvm.fshr.i32` **不落单指令**：语义对、
+    也不产生外部调用，但 LLVM 19 的 NVPTX 后端把它展开成 `and/shl/shr/not/or`
+    五六条。所以走**内联汇编** `shf.{l,r}.wrap.b32` —— 这是全仓第二处内联汇编
+    （第一处是 `bar.red`，C17），理由相同：目标指令存在、但没有能落上去的 intrinsic。
+  - **wrap 不是 clamp**：`__funnelshift_l/_r` 是 `shift & 31`，`_lc`/`_rc` 才是
+    `min(shift, 32)`。依据是**本机 CUDA 头** `/usr/local/cuda/include/sm_32_intrinsics.h`
+    的原文注释（离线可查，不靠印象）。本仓只提供非 `c` 的两条，头注释写明差异。
+
+  用例 `tests/golden/e2e/byte_perm_funnel.cu`：`__byte_perm` 覆盖 7 个选择子
+  （含 **8..15 的符号扩展**：`0x8888` → `0xFFFFFFFF`、`0x9999` → `0x00000000`），
+  漏斗移位覆盖 shift ∈ {0,1,4,16,31,**32**,**33**}，后两档是 wrap-vs-clamp 的判据。
+  所有输入都由主机传入，避免常量折叠（AGENTS ④）。主机参考实现之外另设**手算锚点**，
+  防止「参考实现也写错」时两边一起绿。
+  形态断言 `..._byte_perm_funnel_instr` 要求 `prmt.b32` + `shf.l.wrap.b32` +
+  `shf.r.wrap.b32` 同时命中，且**不得**出现 `.extern .func`。`make check` **335 → 340**。
+
+  **两次反向验证**：① 把 `shf.l.wrap` 注入成 `shf.l.clamp` → 数值精确红在 shift=32/33
+  （`got=0x123456F8 want=0x89ABCDEF`，即 clamp 取 lo、wrap 取 hi）＋ 形态红；
+  ② 交换 `prmt` 的 x/y → 数值 6 条红、**形态仍绿**（同型实参顺序错只有数值能抓，
+  与 wmma 的 A/B 传反同类）。
+
 - **KI-3 红线 ②：wmma 数据指针的 32 字节对齐诊断**：`cool_wmma_load_*` / `cool_wmma_store_d_row`
   的数据指针若**可证明**不足 32 字节对齐，现在编译期报错并给出源位置；
   以前这种写法编得过、跑得动、只有数值错（KI-3 记的第 2 个例子正是 `a + 1`）。

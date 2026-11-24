@@ -1103,6 +1103,43 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 DEPENDS golden_device_il_to_ptx_int_builtins)
         endif()
 
+        # C16 补遗：字节选择（__byte_perm → prmt.b32）与漏斗移位
+        # （__funnelshift_l/_r → shf.{l,r}.wrap.b32，走内联汇编）。
+        # 数值侧锁三件事：prmt 的 nibble 语义（含 8..15 的**符号扩展**）、漏斗移位的
+        # 方向（_l 取高 32 位、_r 取低 32 位）、以及 **wrap 而不是 clamp**
+        # （shift = 32 / 33 必须与 0 / 1 等价）。输入全部来自主机，避免常量折叠。
+        set(_e2e_bpf_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_byte_perm_funnel_run")
+        add_test(NAME e2e_hacc_byte_perm_funnel_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/byte_perm_funnel.cu"
+                    -o "${_e2e_bpf_exe}")
+        add_test(NAME e2e_hacc_byte_perm_funnel_run COMMAND "${_e2e_bpf_exe}")
+        set_tests_properties(e2e_hacc_byte_perm_funnel_run PROPERTIES
+            DEPENDS e2e_hacc_byte_perm_funnel_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "byteperm OK")
+
+        # 形态：三条指令都要命中，且**不得**出现 `.extern .func` —— intrinsic 名写错时
+        # llc 不报错，只会静默生成外部调用（S1 spike 的教训，判据必须是「没有外部调用」）。
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_bpf_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_byte_perm_funnel.cil")
+            set(_bpf_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_byte_perm_funnel.ptx")
+            add_test(NAME golden_frontend_byte_perm_funnel
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_bpf_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/byte_perm_funnel.cu")
+            add_test(NAME golden_device_il_to_ptx_byte_perm_funnel
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_bpf_ptx}" "${_bpf_cil}")
+            set_tests_properties(golden_device_il_to_ptx_byte_perm_funnel PROPERTIES
+                DEPENDS golden_frontend_byte_perm_funnel)
+            add_test(NAME golden_device_il_to_ptx_byte_perm_funnel_instr
+                COMMAND sh -c "grep -qF 'prmt.b32' \"$1\" && grep -qF 'shf.l.wrap.b32' \"$1\" && grep -qF 'shf.r.wrap.b32' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                        _ "${_bpf_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_byte_perm_funnel_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_byte_perm_funnel)
+        endif()
+
         # P6/R5 第二批：__ldg（只读数据缓存加载）。
         # 数值上应与普通 load 一致；PTX 上必须出 ld.global.nc —— 只加 metadata、
         # 不做地址空间转换时，PTX 会静默退回普通 ld.global（spike 实测）。
