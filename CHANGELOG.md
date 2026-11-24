@@ -6,6 +6,55 @@
 
 ### Added
 
+- **range-based `for`（C35 S-4）**：`for (int v : a)` 此前报
+  `不支持的语句 kind（… range-for、asm、coroutine 暂不支持）`。
+
+  **TODO 里「一个 handler + `kStmtTable` 一行」的成本估算实测不成立**，值得记下来：
+  EDG 确实把语义降成了 il_def.h 描述的那套展开
+  （`__range` / `__begin` / `__end` + `__begin != __end` + `++__begin` + `v = *__begin`），
+  但**这四个变量都没有对应的 `stmk_decl` / `stmk_init`** —— 语句链里根本没有它们，
+  只有变量自己挂的 `init_kind=initk_dynamic` + `dynamic-init`。后端必须自己物化四处初始化。
+
+  另两个实测事实：
+  1. `__range` 的类型是 **`int (&)[N]`**，初始化表达式是 `eok_reference_to`；`__begin` 的
+     初始化里还有 `eok_ref_indirect`。而 **a_type 里引用就是 `tk_pointer`**
+     （il_def.h: "Also used for references in C++"），所以不需要新增类型映射。
+  2. 这两个 `eok_` **只对 `compiler_generated` 节点放行**（`require_generated_reference`）：
+     用户手写的 `int& r = x;` 仍然 fail loud，**语言子集（ADR 0004）没有扩大**。
+
+  **踩坑**：隐藏变量**没有 `source_corresp.name`**，把空指针交给 `CreateAlloca` 的 Twine
+  会**直接段错误** —— 症状是 `coolicc` 无任何诊断、退出码 139，比报错难查得多。
+  现已给占位名 `hacc.tmp`。
+
+  用例 `tests/golden/e2e/range_for.cu`：局部数组求和、迭代次数、迭代变量每轮更新
+  （`last` 必须是末元素）、**`__shared__` 数组**（引用指向 addrspace(3)，与 generic 槽位之间
+  需要一次显式转换）、浮点元素。形态断言 `..._range_for_shared` 要求 `ld.shared.u32` 与
+  `__shared_sh+4`（元素步进 4 字节）同时命中。
+  **注意形态断言锁不了循环指令**：`-O2` 把三处定长循环整个展开，`bra`/`setp` 一条不留
+  （与 C27 递归被闭式化成等差数列同源）。`make check` **326 → 331**。
+
+  **反向验证**：把迭代变量的取值提到循环外（只取一次）→ e2e 数值 4 条红
+  （`out[0] got=21 want=24`、`out[2] got=7 want=9` …），且共享数组那条形态断言同时红
+  （只剩 `[__shared_sh]`、没有 `+4`）—— 双档都有效。
+
+- **指针相减 `p - q`（C35 S-5）**：此前报 `不支持的运算符 "pd"`。IL 里的枚举名实为
+  **`eok_pdiff`**（il_def.h: "Pointer difference … returns an integer (ptrdiff_t)"），
+  `pd` 只是 `db_operator_names[]` 的可读名 —— TODO 原记的 `eok_pd` 已订正。
+
+  实现为 `(ptrtoint p - ptrtoint q) / sizeof(*p)`，即 GEP 的逆运算；除数不手算 sizeof，
+  而用 `&((T*)null)[1]` 的 ptrtoint（GEP 常量表达式）交给后端按 DataLayout 折叠。
+  新增 `OpClass::PtrDiff` + `emit_pointer_diff`（纯 hacc 侧，coolrt 零改动）。
+  **实测确认 EDG 不会预先把差值缩放**（否则 `float*` 那组会算成 0）。
+
+  用例 `tests/golden/e2e/ptr_diff.cu`：正距离 / 负方向 / `float*` 的 ÷4 缩放 /
+  **64 位结果** / 顺带回归指针比较。64 位那组是必要的：`out[]` 是 int，存之前已截断，
+  而 `-O2` 把 i32 的 `sdiv` 折成**裸 `shr.u64`**（负数靠截断才碰巧对）；存进 `long long`
+  才真正要求除法的符号语义。形态断言 `..._ptr_diff_scaled` 要求 `sub.s64` + `shr.u64`。
+  `make check` **321 → 326**。
+
+  **反向验证**：把除数乘 2 → 数值 5 条红（`out[0] got=3 want=7` …），指针比较两条仍绿
+  （它们不经过缩放，正说明断言分层是对的）。
+
 - **二维 / 多维数组下标（C35 S-1，修的是真 bug 而非子集限制）**：`__shared__ float A[4][4]`
   的 `A[i][j]` 此前**编译期就炸**：`error: base of getelementptr must be a pointer`
   （IR 是 `getelementptr [4 x float], [4 x float] %4`）。coblas 的 sgemm/hgemm 至今靠

@@ -513,6 +513,9 @@ llvm::Value* translate_address_constant(a_constant_ptr c, an_expr_node_ptr expr,
 // 表达式翻译主体（不含 M3.4 的位置补全包装，见 translate_expr）。
 llvm::Value* translate_expr_inner(an_expr_node_ptr expr, KernelContext& kc);
 llvm::Value* translate_subscript(an_expr_node_ptr expr, KernelContext& kc);
+// range-for 引用管道的放行检查（定义在一元运算一节）：左值路径也要用它，
+// 故此处前置声明。
+void require_generated_reference(an_expr_node_ptr expr, const char* what);
 // 成员访问的地址（v.x / out4[i].x / a.b.c）：定义在结构体成员一节，
 // 但左值翻译（translate_expr_address）要用它，故前置声明。两者互相递归。
 llvm::Value* try_translate_member_address(an_expr_node_ptr expr, KernelContext& kc);
@@ -593,23 +596,17 @@ bool is_identity_adjust(an_expr_operator_kind op) {
     return op == eok_class_rvalue_adjust || op == eok_lvalue_adjust;
 }
 
-// 把表达式翻译为「地址」（lvalue）。支持变量、*p、a[i] 与成员访问（含嵌套）。
-llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
-    if (expr == nullptr) {
-        fail("取地址时表达式为空");
-    }
-    if (expr->kind == enk_variable) {
-        return variable_address(expr->variant.variable.ptr, kc);
-    }
-    if (expr->kind != enk_operation) {
-        fail("不支持的左值表达式（仅支持变量、*p、a[i] 与成员）");
-    }
-    if (is_identity_adjust(expr->variant.operation.kind)) {
-        return translate_expr_address(expr->variant.operation.operands, kc);
-    }
+// 左值运算的共同部分（*p / a[i] / 成员 / 引用管道）。
+// 单独成函数是为了让 translate_expr_address 只做「变量与非运算节点的分流」——
+// 全堆在一个 switch 里会把它的圈复杂度顶过门限 10（实测 11）。
+llvm::Value* translate_lvalue_operation(an_expr_node_ptr expr, KernelContext& kc) {
     switch (expr->variant.operation.kind) {
         case eok_indirect:
             // *p 的地址就是 p 的值。
+            return translate_expr(expr->variant.operation.operands, kc);
+        case eok_ref_indirect:
+            // `*引用` 的地址 = 引用变量里存着的指针（range-for 管道，见 translate_unary）。
+            require_generated_reference(expr, "eok_ref_indirect");
             return translate_expr(expr->variant.operation.operands, kc);
         case eok_subscript:
             // a[i] 的地址即 GEP 结果（translate_subscript 返回元素地址）。
@@ -628,6 +625,23 @@ llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
         default:
             fail("左值上下文：" + unsupported_operator_message(expr->variant.operation.kind));
     }
+}
+
+// 把表达式翻译为「地址」（lvalue）。支持变量、*p、a[i] 与成员访问（含嵌套）。
+llvm::Value* translate_expr_address(an_expr_node_ptr expr, KernelContext& kc) {
+    if (expr == nullptr) {
+        fail("取地址时表达式为空");
+    }
+    if (expr->kind == enk_variable) {
+        return variable_address(expr->variant.variable.ptr, kc);
+    }
+    if (expr->kind != enk_operation) {
+        fail("不支持的左值表达式（仅支持变量、*p、a[i] 与成员）");
+    }
+    if (is_identity_adjust(expr->variant.operation.kind)) {
+        return translate_expr_address(expr->variant.operation.operands, kc);
+    }
+    return translate_lvalue_operation(expr, kc);
 }
 
 // 常量 → LLVM 常量。
@@ -801,6 +815,37 @@ llvm::Value* emit_pointer_step(an_expr_operator_kind op, a_type_ptr ptr_type, ll
     a_type_ptr pointee = skip_typerefs(ptr_type)->variant.pointer.type;
     llvm::Type* elem_ty = map_type(pointee, kc.ctx);
     return kc.builder.CreateGEP(elem_ty, ptr_val, idx_val);
+}
+
+// 指针相减（`p - q`，C35 S-5）：结果是**元素个数**，不是字节差。
+//
+// EDG 的节点名是 **`eok_pdiff`**（il_def.h: "Pointer difference. Difference between
+// two pointers, returns an integer (ptrdiff_t)."）。诊断里显示的 `pd` 只是
+// `db_operator_names[]` 的可读名，按它拼成 `eok_pd` 是**错的** —— C35 表格里
+// 当初就这么记的，已随本条改正。
+//
+// 换算：`(ptrtoint p - ptrtoint q) / sizeof(*p)`，即 GEP 的逆运算。
+// 除数**不手算 sizeof**：用 `&((T*)null)[1]` 的 ptrtoint 表达，由后端按 DataLayout
+// 折叠（GEP 常量表达式）。手算要自己处理聚合/向量/对齐，容易算错。
+llvm::Value* emit_pointer_diff(an_expr_node_ptr a, an_expr_node_ptr b, llvm::Value* va,
+                               llvm::Value* vb, KernelContext& kc) {
+    a_type_ptr a_type = skip_typerefs(a->type);
+    a_type_ptr b_type = skip_typerefs(b->type);
+    if (a_type == nullptr || b_type == nullptr || a_type->kind != tk_pointer ||
+        b_type->kind != tk_pointer) {
+        fail("指针相减要求两侧都是指针");
+    }
+    if (!va->getType()->isPointerTy() || !vb->getType()->isPointerTy()) {
+        fail("指针相减的操作数没有翻译成指针（IL 形态可能已变，先 dump IL 再改）");
+    }
+    llvm::Type* i64 = kc.builder.getInt64Ty();
+    llvm::Value* delta = kc.builder.CreateSub(kc.builder.CreatePtrToInt(va, i64),
+                                              kc.builder.CreatePtrToInt(vb, i64));
+    llvm::Value* elem_size_one = kc.builder.CreateGEP(
+        map_type(a_type->variant.pointer.type, kc.ctx),
+        llvm::ConstantPointerNull::get(kc.builder.getPtrTy()), kc.builder.getInt32(1));
+    // 差值必然是元素大小的整数倍，整除即可（负数也成立：向零截断）。
+    return kc.builder.CreateSDiv(delta, kc.builder.CreatePtrToInt(elem_size_one, i64));
 }
 
 // 算 `old ± 1`：步长按类型 —— 整数 ±1、浮点 ±1.0、指针 ±1 个**元素**（GEP 缩放）。
@@ -1157,8 +1202,51 @@ llvm::Value* translate_conditional(an_expr_node_ptr expr, KernelContext& kc) {
 }
 
 // 一元运算：取负 / 取反 / 取址 / 解引用。
+// 放行 range-for 的引用管道（eok_reference_to / eok_ref_indirect）的条件：
+// **只认编译器生成的节点**。用户手写的 `int& r = x;` 仍走「子集未收录」fail loud，
+// 语言范围（ADR 0004）一个字没变 —— 这里放行的只是 EDG 自己为 range-for 铺的管道，
+// 它在 IL 里带 compiler_generated=TRUE（实测 dump 见 build/spike_gaps/s4_range.il.txt）。
+void require_generated_reference(an_expr_node_ptr expr, const char* what) {
+    if (expr->compiler_generated) {
+        return;
+    }
+    fail(std::string("C++ 引用（") + what +
+             "）不在 CUDA 子集内（ADR 0004）；这里只放行 range-for 的编译器生成形态",
+         expr->position);
+}
+
+bool is_generated_reference_operator(an_expr_operator_kind op) {
+    return op == eok_reference_to || op == eok_ref_indirect;
+}
+
+// range-for 的引用管道：eok_reference_to（绑引用 → 值即被绑定对象地址）与
+// eok_ref_indirect（`*引用` → 引用里存着的指针）。
+// 单独成函数是为了不把 translate_unary 的 switch 顶过 CCN 门限（实测并入后 13）。
+llvm::Value* translate_generated_reference(an_expr_operator_kind op, an_expr_node_ptr expr,
+                                           KernelContext& kc) {
+    an_expr_node_ptr operand = expr->variant.operation.operands;
+    require_generated_reference(expr,
+                                op == eok_reference_to ? "eok_reference_to" : "eok_ref_indirect");
+    if (op == eok_reference_to) {
+        // 引用绑定：引用的「值」就是被绑定对象的地址。
+        return translate_expr_address(operand, kc);
+    }
+    llvm::Value* ref = translate_expr(operand, kc);
+    // 被引用对象是数组时，右值语义是「退化成首元素地址」（同 eok_array_to_pointer），
+    // 不能 load 出整个数组值 —— 那会让下一维下标拿到非指针的 GEP base（C35 S-1 同款坑）。
+    a_type_ptr t = skip_typerefs(expr->type);
+    if (t != nullptr && t->kind == tk_array) {
+        return ref;
+    }
+    return kc.builder.CreateLoad(map_type(expr->type, kc.ctx), ref);
+}
+
 llvm::Value* translate_unary(an_expr_operator_kind op, an_expr_node_ptr expr, KernelContext& kc) {
     an_expr_node_ptr operand = expr->variant.operation.operands;
+    // range-for 的引用管道（C35 S-4）走独立函数，见上面的说明。
+    if (is_generated_reference_operator(op)) {
+        return translate_generated_reference(op, expr, kc);
+    }
     switch (op) {
         case eok_indirect: {
             // *p：取 p 的值作为地址，再 load。
@@ -2638,6 +2726,7 @@ enum class OpClass {
     Call,
     ArrayToPointer,
     Subscript,
+    PtrDiff,
     Unsupported
 };
 
@@ -2711,6 +2800,12 @@ bool is_unary_operator(an_expr_operator_kind op) {
         case eok_complement:
         // (bool)x：EDG 用它把任意标量规整为布尔，`!x` / `if (x)` / `a && b`
         // 都会先套一层，所以它不是可选的语法糖。
+        // range-for 的引用管道（C35 S-4）：eok_reference_to / eok_ref_indirect 是
+        // EDG 为 range-for 铺的**编译器生成**节点（IL 里 compiler_generated=TRUE）。
+        // 注意 a_type 里引用就是 tk_pointer（il_def.h: "Also used for references in
+        // C++"），所以这两个节点不需要新的类型映射。
+        case eok_reference_to:
+        case eok_ref_indirect:
         case eok_bool_cast:
             return true;
         default:
@@ -2847,6 +2942,11 @@ bool is_array_to_pointer_operator(an_expr_operator_kind op) {
 bool is_subscript_operator(an_expr_operator_kind op) {
     return op == eok_subscript;
 }
+// 指针相减（`p - q`，C35 S-5）。EDG 给的是专用节点 eok_pdiff —— il_def.h 明写
+// eok_subtract "not used for pointer arithmetic"，所以它不会落到算术类里。
+bool is_pointer_diff_operator(an_expr_operator_kind op) {
+    return op == eok_pdiff;
+}
 
 using OperatorPredicate = bool (*)(an_expr_operator_kind);
 
@@ -2860,6 +2960,7 @@ struct OperatorClassRule {
 // classify_operator 的圈复杂度不随运算符数上涨（CCN 门禁 ≤10）。
 constexpr OperatorClassRule kOperatorClasses[] = {
     {is_assign_operator, OpClass::Assign},
+    {is_pointer_diff_operator, OpClass::PtrDiff},
     {is_arith_operator, OpClass::Arith},
     {is_compare_operator, OpClass::Compare},
     {is_bitwise_operator, OpClass::Bitwise},
@@ -2894,6 +2995,21 @@ llvm::Value* op_assign(an_expr_operator_kind op, an_expr_node_ptr expr, KernelCo
 }
 llvm::Value* op_arith(an_expr_operator_kind op, an_expr_node_ptr expr, KernelContext& kc) {
     return translate_arith(op, expr, kc);
+}
+llvm::Value* op_pointer_diff(an_expr_operator_kind /*op*/, an_expr_node_ptr expr,
+                             KernelContext& kc) {
+    an_expr_node_ptr a = binary_operands(expr->variant.operation.operands, "指针相减");
+    an_expr_node_ptr b = a->next;
+    // 分两步求值：写在同一个调用里参数求值顺序未指定，而两侧都可能带副作用。
+    llvm::Value* va = translate_expr(a, kc);
+    llvm::Value* vb = translate_expr(b, kc);
+    llvm::Value* diff = emit_pointer_diff(a, b, va, vb, kc);
+    // 结果类型是 ptrdiff_t（i64）；IL 若给出别的宽度就显式转换，不留给下游猜。
+    llvm::Type* want = map_type(expr->type, kc.ctx);
+    if (want != diff->getType()) {
+        diff = kc.builder.CreateIntCast(diff, want, /*isSigned=*/true);
+    }
+    return diff;
 }
 llvm::Value* op_compare(an_expr_operator_kind op, an_expr_node_ptr expr, KernelContext& kc) {
     return translate_compare(op, expr, kc);
@@ -2976,12 +3092,19 @@ struct OperationEntry {
 };
 
 constexpr OperationEntry kOperationTable[] = {
-    {OpClass::Assign, op_assign},       {OpClass::Arith, op_arith},
-    {OpClass::Compare, op_compare},     {OpClass::Bitwise, op_bitwise},
-    {OpClass::Logical, op_logical},     {OpClass::Conditional, op_conditional},
-    {OpClass::IncDec, op_incdec},       {OpClass::Cast, op_cast},
-    {OpClass::Unary, op_unary},         {OpClass::DotField, op_dot_field},
-    {OpClass::Call, op_call},           {OpClass::ArrayToPointer, op_array_to_pointer},
+    {OpClass::Assign, op_assign},
+    {OpClass::Arith, op_arith},
+    {OpClass::Compare, op_compare},
+    {OpClass::Bitwise, op_bitwise},
+    {OpClass::Logical, op_logical},
+    {OpClass::Conditional, op_conditional},
+    {OpClass::IncDec, op_incdec},
+    {OpClass::Cast, op_cast},
+    {OpClass::Unary, op_unary},
+    {OpClass::DotField, op_dot_field},
+    {OpClass::Call, op_call},
+    {OpClass::ArrayToPointer, op_array_to_pointer},
+    {OpClass::PtrDiff, op_pointer_diff},
     {OpClass::Subscript, op_subscript},
 };
 
@@ -3103,6 +3226,39 @@ void translate_decl(a_statement_ptr stmt, KernelContext& kc) {
     }
 }
 
+// 取变量的存储地址（alloca），不存在则补建（声明语句可能缺失：参数初始化、
+// range-for 的隐藏变量都是这种情形）。
+llvm::Value* ensure_local_slot(a_variable_ptr var, llvm::Type* ty, KernelContext& kc) {
+    auto it = kc.locals.find(var);
+    if (it != kc.locals.end()) {
+        return it->second;
+    }
+    // 编译器生成的隐藏变量**没有名字**（range-for 的 __range/__begin/__end 实测
+    // source_corresp.name 为空），把空指针交给 CreateAlloca 的 Twine 会直接段错误 ——
+    // 症状是「coolicc 无任何诊断、退出码 139」，比报错难查得多，故这里给占位名。
+    const char* slot_name =
+        (var->source_corresp.name != nullptr) ? var->source_corresp.name : "hacc.tmp";
+    llvm::AllocaInst* slot = kc.builder.CreateAlloca(ty, nullptr, slot_name);
+    kc.locals.emplace(var, slot);
+    return slot;
+}
+
+// 一条 dynamic-init → 初始化值（不落盘）。
+// 两个调用方：stmt_init（源码里的声明初始化）与 range-for 的隐藏变量
+// （后者在 IL 里没有 stmt_init，只有变量自己挂着的 initializer）。
+llvm::Value* dynamic_init_value(a_variable_ptr var, a_dynamic_init_ptr di, KernelContext& kc) {
+    switch (di->kind) {
+        case dik_expression:
+            return translate_expr(di->variant.expression, kc);
+        case dik_constant:
+            return translate_constant(di->variant.constant.ptr, kc.ctx);
+        case dik_zero:
+            return llvm::Constant::getNullValue(map_type(var->type, kc.ctx));
+        default:
+            fail("不支持的初始化 kind（M3.1 覆盖 dik_expression/dik_constant/dik_zero）");
+    }
+}
+
 // 动态初始化：int c = a + b; 走这里（dik_expression）。
 // M3.1 扩展：dik_constant（int t = 0;）/ dik_zero（零初始化）。
 void translate_init(a_statement_ptr stmt, KernelContext& kc) {
@@ -3114,28 +3270,8 @@ void translate_init(a_statement_ptr stmt, KernelContext& kc) {
     if (var == nullptr) {
         fail("stmk_init 的 dynamic_init 未指向变量");
     }
-    auto it = kc.locals.find(var);
-    if (it == kc.locals.end()) {
-        // 声明语句可能缺失（如参数初始化），补建 alloca。
-        llvm::Type* ty = map_type(var->type, kc.ctx);
-        llvm::AllocaInst* slot = kc.builder.CreateAlloca(ty, nullptr, var->source_corresp.name);
-        it = kc.locals.emplace(var, slot).first;
-    }
-    llvm::Value* val = nullptr;
-    switch (di->kind) {
-        case dik_expression:
-            val = translate_expr(di->variant.expression, kc);
-            break;
-        case dik_constant:
-            val = translate_constant(di->variant.constant.ptr, kc.ctx);
-            break;
-        case dik_zero:
-            val = llvm::Constant::getNullValue(map_type(var->type, kc.ctx));
-            break;
-        default:
-            fail("不支持的初始化 kind（M3.1 覆盖 dik_expression/dik_constant/dik_zero）");
-    }
-    kc.builder.CreateStore(val, it->second);
+    llvm::Value* slot = ensure_local_slot(var, map_type(var->type, kc.ctx), kc);
+    kc.builder.CreateStore(dynamic_init_value(var, di, kc), slot);
 }
 
 // 条件表达式 → i1（br 用）。EDG 已把 if / 循环的测试表达式标准化为整型/布尔。
@@ -3377,6 +3513,108 @@ void translate_for(a_statement_ptr stmt, KernelContext& kc) {
     kc.builder.SetInsertPoint(end_bb);
 }
 
+// ---- range-based for（stmk_range_based_for，C35 S-4）----
+//
+// il_def.h §stmk_range_based_for 给的展开是：
+//   { auto&& __range = init; auto __begin = begin-expr; auto __end = end-expr;
+//     for (; __begin != __end; ++__begin) { for-range-decl = *__begin; body } }
+//
+// 但 IL **只给了这几个变量的指针 + 各自的 dynamic-init**（init_kind=initk_dynamic），
+// 语句链里**没有**对应的 stmt_decl / stmt_init —— 所以 TODO C35 里「一个 handler +
+// kStmtTable 里一行」的成本估算不成立，后端必须自己物化四处初始化。
+// 实测 dump 见 build/spike_gaps/s4_range.il.txt。
+//
+// 另：__range 的类型是 `int (&)[3]`，在 a_type 里就是 tk_pointer（引用即指针），
+// 其初始化表达式是 eok_reference_to，__begin 的初始化里还有 eok_ref_indirect ——
+// 这两个 eok_ 只对 compiler_generated 节点放行（见 require_generated_reference）。
+
+// 取隐藏变量的初始化值（不落盘）。null / init_kind 的检查集中在这里。
+llvm::Value* hidden_init_value(a_variable_ptr var, const char* what, KernelContext& kc) {
+    if (var == nullptr) {
+        fail(std::string("range-for 缺少") + what + "变量（IL 形态可能已变，先 dump IL 再改）");
+    }
+    if (var->init_kind != initk_dynamic || var->initializer.dynamic == nullptr) {
+        fail(std::string("range-for 的") + what +
+             "变量没有动态初始化（IL 形态可能已变，先 dump IL 再改）");
+    }
+    return dynamic_init_value(var, var->initializer.dynamic, kc);
+}
+
+// 开槽 + 立即初始化（__range / __begin / __end）。
+// 槽位按**声明类型**开（不是按值类型）：值可能是 shared 的 addrspace(3) 指针，
+// 而声明类型是 generic —— 两边不一致时显式转一次，免得后续按声明类型 load 时对不上。
+void emit_hidden_variable_init(a_variable_ptr var, const char* what, KernelContext& kc) {
+    llvm::Value* value = hidden_init_value(var, what, kc);
+    llvm::Type* slot_ty = map_type(var->type, kc.ctx);
+    if (value->getType() != slot_ty) {
+        value = emit_int_or_ptr_cast(value, slot_ty, /*src_unsigned=*/false, kc);
+    }
+    kc.builder.CreateStore(value, ensure_local_slot(var, slot_ty, kc));
+}
+
+// range-for 的主翻译：先物化 __range/__begin/__end，再按「cond → body → ++begin」走循环。
+void translate_range_for(a_statement_ptr stmt, KernelContext& kc) {
+    a_range_based_for_loop_ptr rfl = stmt->variant.range_based_for_loop.extra_info;
+    if (rfl == nullptr) {
+        fail("range-based for 缺少 extra_info（a_range_based_for_loop）", stmt->position);
+    }
+    if (rfl->use_await) {
+        fail("不支持 for await（range-for 的协程形态）", stmt->position);
+    }
+    if (rfl->ne_call_expr == nullptr || rfl->incr_call_expr == nullptr) {
+        fail(
+            "range-for 缺少「__begin != __end」测试或「++__begin」（IL 形态可能已变，先 dump IL "
+            "再改）",
+            stmt->position);
+    }
+    if (rfl->iterator == nullptr) {
+        fail("range-for 缺少迭代变量（IL 形态可能已变，先 dump IL 再改）", stmt->position);
+    }
+    // C++20 的 init-statement（如 `for (int i = 0; auto v : a)`）先翻译。
+    if (rfl->initialization != nullptr) {
+        translate_statement(rfl->initialization, kc);
+    }
+    emit_hidden_variable_init(rfl->range, "__range", kc);
+    emit_hidden_variable_init(rfl->begin, "__begin", kc);
+    emit_hidden_variable_init(rfl->end, "__end", kc);
+
+    // 迭代变量的槽位在**循环外**开一次：alloca 落在循环体里会变成每轮一次动态栈调整。
+    llvm::Type* iter_ty = map_type(rfl->iterator->type, kc.ctx);
+    llvm::Value* iter_slot = ensure_local_slot(rfl->iterator, iter_ty, kc);
+
+    llvm::Function* fn = kc.builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock* cond_bb = llvm::BasicBlock::Create(kc.ctx, "rangefor.cond", fn);
+    llvm::BasicBlock* body_bb = llvm::BasicBlock::Create(kc.ctx, "rangefor.body", fn);
+    llvm::BasicBlock* inc_bb = llvm::BasicBlock::Create(kc.ctx, "rangefor.inc", fn);
+    llvm::BasicBlock* end_bb = llvm::BasicBlock::Create(kc.ctx, "rangefor.end", fn);
+
+    kc.builder.CreateBr(cond_bb);
+
+    kc.builder.SetInsertPoint(cond_bb);
+    llvm::Value* cond = to_i1(translate_expr(rfl->ne_call_expr, kc), kc);
+    kc.builder.CreateCondBr(cond, body_bb, end_bb);
+
+    kc.builder.SetInsertPoint(body_bb);
+    // 迭代变量 = *__begin —— **每轮都要重取**，不能提到循环外。
+    llvm::Value* iter_val = hidden_init_value(rfl->iterator, "迭代", kc);
+    if (iter_val->getType() != iter_ty) {
+        iter_val = emit_int_or_ptr_cast(iter_val, iter_ty, /*src_unsigned=*/false, kc);
+    }
+    kc.builder.CreateStore(iter_val, iter_slot);
+    translate_statement(stmt->variant.range_based_for_loop.statement, kc);
+    if (!block_terminated(kc)) {
+        kc.builder.CreateBr(inc_bb);
+    }
+
+    kc.builder.SetInsertPoint(inc_bb);
+    translate_expr(rfl->incr_call_expr, kc);
+    if (!block_terminated(kc)) {
+        kc.builder.CreateBr(cond_bb);
+    }
+
+    kc.builder.SetInsertPoint(end_bb);
+}
+
 // 语句种类 → 处理函数。查表分派而不是 switch：新增语句种类只改表一行，
 // 且 dispatch 本身的圈复杂度不随种类增加而上涨（CCN 门禁 ≤10）。
 using StmtHandler = void (*)(a_statement_ptr, KernelContext& kc);
@@ -3432,6 +3670,9 @@ void stmt_switch_case(a_statement_ptr stmt, KernelContext& kc) {
 void stmt_switch(a_statement_ptr stmt, KernelContext& kc) {
     translate_switch(stmt, kc);
 }
+void stmt_range_for(a_statement_ptr stmt, KernelContext& kc) {
+    translate_range_for(stmt, kc);
+}
 
 struct StmtEntry {
     a_statement_kind kind;
@@ -3456,6 +3697,8 @@ constexpr StmtEntry kStmtTable[] = {
 
     {stmk_switch, stmt_switch},
     {stmk_switch_case, stmt_switch_case},
+
+    {stmk_range_based_for, stmt_range_for},
 };
 
 // 语句翻译。
@@ -3471,7 +3714,8 @@ void translate_statement(a_statement_ptr stmt, KernelContext& kc) {
     }
     fail(
         "不支持的语句 kind（M5.3 覆盖 block/expr/decl/init/if/return/empty/while/for/"
-        "do-while/goto/label/switch/switch_case；range-for、asm、coroutine 暂不支持）");
+        "do-while/goto/label/switch/switch_case；C35 S-4 起含 range-based for；"
+        "asm、coroutine 暂不支持）");
 }
 
 // 取函数体 scope：用 EDG 的 scope_for_routine（il.h:3992）。

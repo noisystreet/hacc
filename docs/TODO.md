@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **321/321**、零 SKIP（2026-11-14 本机实测：`ctest -N` = 321；`make check` 的绿
+> `make check` **331/331**、零 SKIP（`ctest -N` 实测 = 331；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -31,7 +31,7 @@
 > 269→274→275→280→281→286→291→296→**301**（C32）→**302**（C34）→**303**（L7）→
 > **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收）→ **311**（三目 S-2 的
 > e2e 两条 + frontend/PTX/形态三条）→ **316**（自增/自减 S-3 的五条）→ **321**（二维数组 S-1
-> 的五条），与 `ctest -N` 实测一致。
+> 的五条）→ **331**（S-5 指针相减 5 条 + S-4 range-for 5 条），与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
 ---
@@ -1126,7 +1126,7 @@
       **对 coblas 的影响**：可以把「运行时读 .ptx」换成「PTX 内嵌进库」，
       部署从「`.so` + `.ptx`」变成单个 `.so`。切换本身是 coblas 侧的活。
 
-- [ ] **C35 C 语言子集缺口（语法级，2026-11-14 实测盘点，未开工）**：
+- [x] **C35 C 语言子集缺口（语法级）—— ✅ 已清零（2026-11-14，S-1/S-2/S-3/S-5/S-4 全部落地）**：
       **与 C16 分开记账**：C16 记的是「设备内建」，本条记的是**普通 C/C++ 语法**。
       这几条此前只散落在 C25 / C26 的正文里，从未进过待办，于是「单一真相」漏掉了
       **最高频的用户可见缺口**。实测材料在 `build/spike_gaps/`（不入库）。
@@ -1136,8 +1136,8 @@
       | **S-1** | ~~**二维数组下标**~~ ✅ **已完成（2026-11-14）** | 原报 `error: base of getelementptr must be a pointer`（IR `getelementptr [4 x float], [4 x float] %4`），**是真 bug**。根因两处：base 按 rvalue 取（数组被 load 成值）→ 改为按类型分叉（数组取地址、指针取值）；部分下标结果仍是数组 → 按 C 语义退化成首元素地址。用例 `array_2d.cu`（共享/局部二维 + `row = A[1]` + `*(A[2]+1)`）；形态断言 `..._array_2d_shared`；反向验证：索引注入常量 0 → 数值 8 条 + 形态双红 | 已落地（**coblas 的一维化绕法可以撤了**） |
       | **S-2** | ~~**三目运算符 `?:`**~~ ✅ **已完成（2026-11-14）** | 原报 `不支持的运算符 "?"`（IL 记作 `eok_question`，operands 三节点链）。已翻成 `br` + `phi`（**保短路**，不是 `select`）；用例 `ternary.cu` + 形态断言 `..._ternary_selp`；反向验证：改成 select 后 `短路失效 then=1 else=1` | 已落地 |
       | **S-3** | ~~**前置 `++k` / `--k`**~~ ✅ **已完成（2026-11-14）** | 实测**后置也不支持**：四个节点 `eok_pre_incr/_pre_decr/_post_incr/_post_decr`。已落地（前置=新值、后置=旧值、地址只求值一次、指针按元素步进）；用例 `incrdecr.cu` + 形态断言 `..._incrdecr_arith`；反向验证：改成「永远返回新值」→ `int[0] got=8 want=7`、`a[j++]=5` 写到 a[1] | 已落地 |
-      | **S-5** | **指针相减**（`p - q`） | 实测报 `不支持的运算符 "pd"`（IL 记作 `eok_pd`）—— C11 时期记为「M2.4 范围外」，但从没进过待办 | `ptrtoint` 相减再除以元素大小（GEP 的逆运算）；顺带能支持 `p < q` 比较 | P1 |
-      | S-4 | **range-based `for`** | `不支持的语句 kind（… range-for、asm、coroutine 暂不支持）` | `stmk_range_based_for` = 一个 handler + `kStmtTable` 里一行，正好验证该扩展点（C11 已留此判断） | P1 |
+      | **S-5** | ~~**指针相减**（`p - q`）~~ ✅ **已完成（2026-11-14）** | 原报 `不支持的运算符 "pd"`。**枚举名纠错**：IL 里是 **`eok_pdiff`**（il_def.h: "Pointer difference … returns an integer (ptrdiff_t)"），`pd` 只是 `db_operator_names[]` 的可读名 —— 按它拼成 `eok_pd` 是错的，本行原记法已订正。用例 `ptr_diff.cu`（正/负方向、`float*` 缩放、64 位结果、指针比较）；形态断言 `..._ptr_diff_scaled` 要求 `sub.s64` + `shr.u64`；反向验证：除数乘 2 → 数值 5 条红、比较 2 条仍绿 | 已落地 |
+      | **S-4** | ~~**range-based `for`**~~ ✅ **已完成（2026-11-14）** | 原估算「一个 handler + `kStmtTable` 一行」**实测不成立**，见下方说明。用例 `range_for.cu`（局部数组 / `__shared__` 数组 / 浮点 / 迭代次数 / 迭代变量每轮更新）；形态断言 `..._range_for_shared` 要求 `ld.shared.u32` + `__shared_sh+4`；反向验证：把迭代变量提到循环外 → 数值 4 条 + 形态 1 条**双档红** | 已落地 |
 
       **为什么 S-1 排第一**：它让**最标准的 kernel 写法**直接编不过，而错误信息完全指向
       LLVM 内部（用户看不懂）；coblas 的 sgemm/hgemm 至今只能「一维化 + 手算下标」绕开
@@ -1148,6 +1148,35 @@
       并做反向验证。S-1 的形态断言要能区分「不报错」与「真算对」——它当前的表现是
       **编译期就炸**，所以修好后必须有一条二维访问数值正确的用例。
       S-2 必须专测**短路**：`cond ? f() : g()` 里未被选中的分支不得产生副作用。
+
+      **S-5 实现要点**（`OpClass::PtrDiff` + `emit_pointer_diff`，纯 hacc 侧、coolrt 零改动）：
+      - 换算 `(ptrtoint p - ptrtoint q) / sizeof(*p)`，即 GEP 的逆运算。除数**不手算
+        sizeof**：用 `&((T*)null)[1]` 的 ptrtoint（GEP 常量表达式），由后端按 DataLayout
+        折叠 —— 手算要自己处理聚合/向量/对齐，容易算错。
+      - **实测确认 EDG 不会预先把差值缩放**：若它已经除过，`float*` 那组会算出 0 而不是 n。
+      - 用例特意加了 **64 位那组**：`out[]` 是 int，结果存之前已截断到 32 位，而 `-O2`
+        把 i32 的 `sdiv` 折成**裸 `shr.u64`**（负数靠截断才碰巧对）。存进 `long long`
+        才真正要求除法的符号语义，实测 i64 版本另有符号偏置修正。
+      - 顺带回归指针比较（`p > q` / `p == q`）：icmp 对指针本就合法，此前没人测过。
+
+      **S-4 实测形态与「成本很小」的估算不符（重要，别照旧估算排期）**：
+      EDG 确实把 range-for 降成了 `__range/__begin/__end` + `begin != end` + `++begin`
+      （il_def.h 有完整叙述），但**这四个变量都没有对应的 `stmk_decl` / `stmk_init`**，
+      只有变量自己挂的 `init_kind=initk_dynamic` + `dynamic-init`。因此后端必须自己物化
+      四处初始化。另外两个新事实：
+      1. `__range` 的类型是 **`int (&)[N]`**，初始化是 `eok_reference_to`；`__begin`
+         的初始化里还有 `eok_ref_indirect`。**a_type 里引用就是 `tk_pointer`**
+         （il_def.h: "Also used for references in C++"），所以不需要新的类型映射。
+      2. 这两个 `eok_` **只对 `compiler_generated` 节点放行**（`require_generated_reference`）：
+         用户手写的 `int& r = x;` 仍然 fail loud —— **语言子集（ADR 0004）一个字没变**。
+      - 踩坑：隐藏变量**没有 `source_corresp.name`**，把空指针交给 `CreateAlloca` 的 Twine
+        会**直接段错误**（`coolicc` 无任何诊断、退出码 139）。已改给占位名。
+      - 迭代变量的槽位在循环外开一次（alloca 落循环体里会变成每轮一次动态栈调整），
+        但**值必须每轮重取**（`v = *__begin`）—— 这正是反向验证注入的那一处。
+      - `-O2` 会把定长 range-for **整个展开**（本用例三处循环全无 `bra`/`setp` 残留，
+        与 C27 递归被闭式化成等差数列同源）。所以形态断言只能锁**访存形态**：
+        `ld.shared.u32` + `__shared_sh+4`（元素步进 4 字节；按字节步进会是 `+1`），
+        不能锁循环指令。**这条对后来者尤其重要：定长循环的形态断言必然空转。**
 
 - [ ] **C16 表达力缺口盘点（本轮登记，未开工）**：与 coolrt 的 R4–R7 **成对推进**。
       **声明与主机侧的状态以 `coolruntime/docs/TODO.md` A 段 +

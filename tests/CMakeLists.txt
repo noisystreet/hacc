@@ -1754,6 +1754,74 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         _ "${_array2d_ptx}")
             set_tests_properties(golden_device_il_to_ptx_array_2d_shared PROPERTIES
                 DEPENDS golden_device_il_to_ptx_array_2d)
+
+            # C35 S-5：指针相减（eok_pdiff）—— 结果是**元素个数**，不是字节差。
+            # 数值侧覆盖四种：正距离 / 负方向（操作数不能弄反）/ float 元素缩放 /
+            # 64 位结果（i32 会被截断，逻辑右移也能「碰巧对」，单测 i32 不够）。
+            set(_pdiff_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_ptr_diff_run")
+            add_test(NAME e2e_hacc_ptr_diff_build
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/ptr_diff.cu"
+                        -o "${_pdiff_exe}")
+            add_test(NAME e2e_hacc_ptr_diff_run COMMAND "${_pdiff_exe}")
+            set_tests_properties(e2e_hacc_ptr_diff_run PROPERTIES
+                DEPENDS e2e_hacc_ptr_diff_build
+                SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "ptrdiff OK")
+
+            # 形态：`sub.s64`（ptrtoint 相减真的发生）+ `shr.u64`（缩放那一步存在）。
+            # 说明：`-O2` 把 sdiv 折成移位序列，除数的具体形态会随上下文变（i32 结果
+            # 截断后是裸 shr，i64 结果还要加符号偏置），所以不锁更细的指令。
+            set(_pdiff_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_ptr_diff.cil")
+            set(_pdiff_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_ptr_diff.ptx")
+            add_test(NAME golden_frontend_ptr_diff
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_pdiff_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/ptr_diff.cu")
+            add_test(NAME golden_device_il_to_ptx_ptr_diff
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_pdiff_ptx}" "${_pdiff_cil}")
+            set_tests_properties(golden_device_il_to_ptx_ptr_diff PROPERTIES
+                DEPENDS golden_frontend_ptr_diff)
+            add_test(NAME golden_device_il_to_ptx_ptr_diff_scaled
+                COMMAND sh -c "grep -qF 'sub.s64' \"$1\" && grep -qF 'shr.u64' \"$1\""
+                        _ "${_pdiff_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_ptr_diff_scaled PROPERTIES
+                DEPENDS golden_device_il_to_ptx_ptr_diff)
+
+            # C35 S-4：range-based for（EDG 的隐藏变量 __range/__begin/__end 由后端物化）。
+            # 数值侧覆盖：局部数组求和 / 迭代次数与迭代变量每轮更新 / __shared__ 数组
+            # （引用指向 addrspace(3)）/ 浮点元素。注意**不锁循环指令**：-O2 会把定长
+            # 循环整个展开（与 C27 递归被闭式化同源），`bra`/`setp` 断言必然空转。
+            set(_rf_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_range_for_run")
+            add_test(NAME e2e_hacc_range_for_build
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/range_for.cu"
+                        -o "${_rf_exe}")
+            add_test(NAME e2e_hacc_range_for_run COMMAND "${_rf_exe}")
+            set_tests_properties(e2e_hacc_range_for_run PROPERTIES
+                DEPENDS e2e_hacc_range_for_build
+                SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "rangefor OK")
+
+            # 形态：`ld.shared.u32`（共享数组真的走 shared）+ `__shared_sh+4`
+            # （元素步进 4 字节；按字节步进会是 +1）。两条**同时**命中才算过。
+            set(_rf_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_range_for.cil")
+            set(_rf_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_range_for.ptx")
+            add_test(NAME golden_frontend_range_for
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_rf_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/range_for.cu")
+            add_test(NAME golden_device_il_to_ptx_range_for
+                COMMAND coolicc --from-il -arch=sm_80 -O2 -o "${_rf_ptx}" "${_rf_cil}")
+            set_tests_properties(golden_device_il_to_ptx_range_for PROPERTIES
+                DEPENDS golden_frontend_range_for)
+            add_test(NAME golden_device_il_to_ptx_range_for_shared
+                COMMAND sh -c "grep -qF 'ld.shared.u32' \"$1\" && grep -qF '__shared_sh+4' \"$1\""
+                        _ "${_rf_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_range_for_shared PROPERTIES
+                DEPENDS golden_device_il_to_ptx_range_for)
         endif()
 
         # M4.1 e2e：__device__ 设备全局编译 + 运行 + 结果校验（g_counter == 105）。
