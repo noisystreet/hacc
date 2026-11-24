@@ -1560,6 +1560,31 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 SKIP_RETURN_CODE 77
                 PASS_REGULAR_EXPRESSION "mma OK")
 
+            # KI-3 红线 ②（对齐诊断）：wmma 的 load/store 要求数据指针 32 字节对齐。
+            # 诊断口径是「**可证明**错位才报错」，所以正反两面都要锁：
+            #   反面 → diag_wmma_misaligned.cu（aligned(32) 数组取 +1，偏移 2 字节）；
+            #   正面 → wmma_align_ok.cu（数组本身 / +16 个 f16 = 32 字节 / 内核参数指针）
+            #          这条防的是「把检查写严到误伤合法代码」—— 没有它，把指针参数按
+            #          8 字节算也能让负向用例全绿（C20 的教训）。
+            add_test(NAME diag_wmma_misaligned_position
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_position.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_wmma_misaligned.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}" "17")
+            add_test(NAME diag_wmma_misaligned_message
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_fail.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_wmma_misaligned.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}" "要求 32 字节对齐")
+            set(_wmma_align_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma_align_ok.ptx")
+            add_test(NAME golden_device_wmma_align_ok
+                COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/wmma_align_ok.cu"
+                        --emit=ptx -o "${_wmma_align_ptx}" -I "${HACC_COOLRUNTIME_INCLUDE}")
+            add_test(NAME golden_device_wmma_align_ok_entry
+                COMMAND grep -qE "\\.visible \\.entry wmma_align_ok" "${_wmma_align_ptx}")
+            set_tests_properties(golden_device_wmma_align_ok_entry PROPERTIES
+                DEPENDS golden_device_wmma_align_ok)
+
             # C4 跳过机制：把「没 GPU」与「有 GPU 但初始化失败（如 nvidia_uvm 未加载）」分开。
             # 有 /dev/nvidia0 却枚举不到设备 → 返回 1（FAIL），不再伪装成 SKIP。
             set(_gpu_state_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_gpu_state_run")

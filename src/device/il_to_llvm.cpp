@@ -29,6 +29,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1757,6 +1758,283 @@ llvm::Value* emit_wmma_builtin(WmmaKind kind, const std::vector<llvm::Value*>& a
     return nullptr;
 }
 
+// --------------------------------------------------------------------------- //
+// KI-3 红线 ②：wmma 数据指针的 32 字节对齐检查
+// --------------------------------------------------------------------------- //
+//
+// wmma 的 load/store 走 PTX `.aligned` 变体，要求数据指针 **32 字节对齐**；
+// 对齐不足属**静默出错**（编得过、跑得动、数值错），与 KI-1 同类，是本项目最忌讳的一类。
+//
+// 口径：**只在「能证明错位」时报错，证不出来就放行。**
+// 32B 对齐在 CUDA 里是运行期约束（内核参数指向的全局内存由调用方保证），编译器无权
+// 假设用户错了；反过来，凡是能静态算出来的（显式 aligned(N)、对象自身自然对齐、
+// **常量**元素偏移）就必须挡在编译期 —— KI-3 记的第 2 个例子 `a + 1` 正是这种。
+//
+// aligned 属性的落点见 C31：在 **`a_variable::alignment`** 上（不是 `a_type::alignment`，
+// 后者是元素的自然对齐）。
+
+// 标量的字节大小与自然对齐；非标量返回 false。
+bool scalar_size_align(llvm::Type* ty, uint64_t& size, uint64_t& align) {
+    if (ty->isIntegerTy()) {
+        size = align = static_cast<uint64_t>(ty->getIntegerBitWidth()) / 8;
+        return size != 0;
+    }
+    if (ty->isHalfTy()) {
+        size = align = 2;
+        return true;
+    }
+    if (ty->isFloatTy()) {
+        size = align = 4;
+        return true;
+    }
+    if (ty->isDoubleTy()) {
+        size = align = 8;
+        return true;
+    }
+    if (ty->isPointerTy()) {
+        size = align = 8;
+        return true;
+    }
+    return false;
+}
+
+uint64_t round_up_to(uint64_t value, uint64_t align) {
+    return (align == 0) ? value : ((value + align - 1) / align) * align;
+}
+
+// 对齐推断的几个入口互相递归（padd → pointer_alignment → …），故前置声明。
+uint64_t pointer_alignment(an_expr_node_ptr expr, KernelContext& kc);
+
+bool struct_size_align(llvm::StructType* st, uint64_t& size, uint64_t& align);
+
+// LLVM 类型的字节大小与 ABI 对齐。**手算而不是问 DataLayout**：本模块没有设
+// DataLayout（全仓无 setDataLayout），空布局下 getABITypeAlign 的结果不可信。
+bool layout_size_align(llvm::Type* ty, uint64_t& size, uint64_t& align) {
+    if (ty == nullptr) {
+        return false;
+    }
+    if (scalar_size_align(ty, size, align)) {
+        return true;
+    }
+    if (auto* arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        uint64_t elem_size = 0;
+        uint64_t elem_align = 0;
+        if (!layout_size_align(arr->getElementType(), elem_size, elem_align)) {
+            return false;
+        }
+        size = elem_size * static_cast<uint64_t>(arr->getNumElements());
+        align = elem_align;
+        return true;
+    }
+    if (auto* vec = llvm::dyn_cast<llvm::FixedVectorType>(ty)) {
+        uint64_t elem_size = 0;
+        uint64_t elem_align = 0;
+        if (!layout_size_align(vec->getElementType(), elem_size, elem_align)) {
+            return false;
+        }
+        size = elem_size * static_cast<uint64_t>(vec->getNumElements());
+        // LLVM 的向量 ABI 对齐就是总字节数（2 / 4 / 8 / 16 …）。
+        align = size;
+        return true;
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        return struct_size_align(st, size, align);
+    }
+    return false;
+}
+
+// 结构体布局：按成员的 ABI 对齐逐个填充，整体对齐取成员最大对齐。
+bool struct_size_align(llvm::StructType* st, uint64_t& size, uint64_t& align) {
+    uint64_t offset = 0;
+    uint64_t max_align = 1;
+    for (llvm::Type* member : st->elements()) {
+        uint64_t member_size = 0;
+        uint64_t member_align = 0;
+        if (!layout_size_align(member, member_size, member_align)) {
+            return false;
+        }
+        offset = round_up_to(offset, member_align) + member_size;
+        if (member_align > max_align) {
+            max_align = member_align;
+        }
+    }
+    size = round_up_to(offset, max_align);
+    align = max_align;
+    return true;
+}
+
+// 表达式里的**整型常量**（含套在外面的恒等调整）；不是常量返回 false。
+bool constant_integer(an_expr_node_ptr expr, int64_t& value) {
+    if (expr == nullptr) {
+        return false;
+    }
+    if (expr->kind == enk_operation && is_identity_adjust(expr->variant.operation.kind)) {
+        return constant_integer(expr->variant.operation.operands, value);
+    }
+    if (expr->kind != enk_constant) {
+        return false;
+    }
+    a_constant_ptr c = expr->variant.constant.ptr;
+    if (c == nullptr || c->kind != ck_integer) {
+        return false;
+    }
+    const bool is_signed = !is_unsigned_integer(strip_typeref(c->type));
+    a_host_large_integer host_val = 0;
+    a_boolean err = FALSE;
+    conv_integer_value_to_host_large_integer(&c->variant.integer_value, is_signed, &host_val, &err);
+    if (err) {
+        return false;
+    }
+    value = static_cast<int64_t>(host_val);
+    return true;
+}
+
+// 已知对齐 base 加上常量字节偏移 off → 实际对齐 = gcd(base, off)。
+// base 未知（0）时整体未知 —— gcd(0, off) 会「凭空」返回 off，那是错的，故先拦。
+uint64_t align_after_offset(uint64_t base, uint64_t off) {
+    if (base == 0) {
+        return 0;
+    }
+    return (off == 0) ? base : std::gcd(base, off);
+}
+
+// 变量的**地址**对齐（不是指针变量的值）。显式 aligned(N) 优先，否则取对象类型的
+// 自然对齐。指针/引用变量一律未知：它指向哪块内存与该变量自身无关，内核参数更是
+// 由调用方保证（CUDA 下是 256 字节），不该被当 8 字节。
+uint64_t variable_address_alignment(a_variable_ptr v, KernelContext& kc) {
+    if (v == nullptr) {
+        return 0;
+    }
+    a_type_ptr t = skip_typerefs(v->type);
+    if (t == nullptr || t->kind == tk_pointer) {
+        return 0;
+    }
+    const uint64_t explicit_align = static_cast<uint64_t>(v->alignment);
+    if (explicit_align > 0) {
+        return explicit_align;
+    }
+    uint64_t size = 0;
+    uint64_t align = 0;
+    return layout_size_align(map_type(t, kc.ctx), size, align) ? align : 0;
+}
+
+// `&x` 这类取地址：只有「变量」能确定，成员/临时对象保守返回未知。
+uint64_t object_alignment(an_expr_node_ptr expr, KernelContext& kc) {
+    if (expr != nullptr && expr->kind == enk_variable) {
+        return variable_address_alignment(expr->variant.variable.ptr, kc);
+    }
+    return 0;
+}
+
+// 已知基址对齐 + 常量元素下标 + 元素大小 → gcd(base, |idx| * es)。
+uint64_t alignment_of_element_offset(uint64_t base, an_expr_node_ptr idx_expr, llvm::Type* elem_ty,
+                                     KernelContext& kc) {
+    int64_t idx = 0;
+    uint64_t elem_size = 0;
+    uint64_t elem_align = 0;
+    if (base == 0 || !constant_integer(idx_expr, idx)) {
+        return 0;
+    }
+    if (!layout_size_align(elem_ty, elem_size, elem_align)) {
+        return 0;
+    }
+    const uint64_t magnitude = static_cast<uint64_t>((idx < 0) ? -idx : idx);
+    return align_after_offset(base, magnitude * elem_size);
+}
+
+// `p ± i`（eok_padd / eok_psubtract）：取指针那一侧的对齐与 pointee 元素大小。
+uint64_t pointer_step_alignment(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr a = expr->variant.operation.operands;
+    an_expr_node_ptr b = (a != nullptr) ? a->next : nullptr;
+    if (a == nullptr || b == nullptr) {
+        return 0;
+    }
+    a_type_ptr a_type = skip_typerefs(a->type);
+    a_type_ptr b_type = skip_typerefs(b->type);
+    const bool a_is_ptr = (a_type != nullptr && a_type->kind == tk_pointer);
+    const bool b_is_ptr = (b_type != nullptr && b_type->kind == tk_pointer);
+    if (a_is_ptr == b_is_ptr) {
+        return 0;
+    }
+    const uint64_t base = pointer_alignment(a_is_ptr ? a : b, kc);
+    a_type_ptr ptr_type = a_is_ptr ? a_type : b_type;
+    return alignment_of_element_offset(base, a_is_ptr ? b : a,
+                                       map_type(ptr_type->variant.pointer.type, kc.ctx), kc);
+}
+
+// `A[i]`：基是数组（退化成首元素地址）或指针，元素类型即 expr->type。
+// 二维 `A[i][j]` 会自然复合：内层的 expr->type 是「行数组」，大小即行跨度。
+uint64_t subscript_alignment(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr base = expr->variant.operation.operands;
+    an_expr_node_ptr idx_expr = (base != nullptr) ? base->next : nullptr;
+    if (base == nullptr || idx_expr == nullptr) {
+        return 0;
+    }
+    return alignment_of_element_offset(pointer_alignment(base, kc), idx_expr,
+                                       map_type(expr->type, kc.ctx), kc);
+}
+
+uint64_t pointer_alignment_operation(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr operand = expr->variant.operation.operands;
+    switch (expr->variant.operation.kind) {
+        // 退化 / 指针间转换 / 引用解引用都不改地址。
+        case eok_array_to_pointer:
+        case eok_cast:
+        case eok_ref_indirect:
+            return pointer_alignment(operand, kc);
+        case eok_address_of:
+            return object_alignment(operand, kc);
+        case eok_padd:
+        case eok_psubtract:
+            return pointer_step_alignment(expr, kc);
+        case eok_subscript:
+            return subscript_alignment(expr, kc);
+        default:
+            return 0;
+    }
+}
+
+// 指针表达式的**可证明**对齐（字节）；0 = 证不出来（调用方一律放行）。
+uint64_t pointer_alignment(an_expr_node_ptr expr, KernelContext& kc) {
+    if (expr == nullptr) {
+        return 0;
+    }
+    if (expr->kind == enk_variable) {
+        return variable_address_alignment(expr->variant.variable.ptr, kc);
+    }
+    if (expr->kind != enk_operation) {
+        return 0;
+    }
+    return pointer_alignment_operation(expr, kc);
+}
+
+// wmma 的 load* / store 里「数据指针」在实参链上的位置（mma 没有指针实参）。
+an_expr_node_ptr wmma_data_argument(WmmaKind kind, an_expr_node_ptr callee) {
+    if (kind == WmmaKind::Mma) {
+        return nullptr;
+    }
+    an_expr_node_ptr first = callee->next;
+    if (first == nullptr) {
+        return nullptr;
+    }
+    // store.d(dst, frag) 的数据在第一个；load*(&frag, data) 在第二个。
+    return (kind == WmmaKind::StoreD) ? first : first->next;
+}
+
+// KI-3 红线 ②的落地点：能证明数据指针不足 32 字节就编译期报错。
+void check_wmma_data_alignment(an_expr_node_ptr data_arg, const char* builtin_name,
+                               an_expr_node_ptr call, KernelContext& kc) {
+    const uint64_t align = pointer_alignment(data_arg, kc);
+    if (align == 0 || align >= 32) {
+        return;
+    }
+    fail(std::string(builtin_name) + " 的数据指针只有 " + std::to_string(align) +
+             " 字节对齐（编译期可证），而 wmma 的 load/store 走 PTX `.aligned` 变体、"
+             "要求 32 字节对齐 —— 对齐不足是静默错值，故在此拒绝。修法：缓冲区声明为 "
+             "__attribute__((aligned(32)))，或改用 32 字节整数倍的偏移（见 known-issues KI-3）",
+         call->position);
+}
+
 // 翻译 wmma 内建调用。返回 nullptr 表示「不是 wmma 内建」，交由调用方继续判定。
 llvm::Value* try_translate_wmma_call(an_expr_node_ptr expr, KernelContext& kc) {
     an_expr_node_ptr callee = expr->variant.operation.operands;
@@ -1780,6 +2058,9 @@ llvm::Value* try_translate_wmma_call(an_expr_node_ptr expr, KernelContext& kc) {
                  std::to_string(args.size()) + " 个）",
              expr->position);
     }
+    // KI-3 红线 ②：能证明数据指针不足 32 字节对齐就编译期拒绝（不再静默出错）。
+    // 放在实参个数校验之后 —— 个数不对时下面的取实参路径本身就不成立。
+    check_wmma_data_alignment(wmma_data_argument(mapping->kind, callee), name, expr, kc);
     return emit_wmma_builtin(mapping->kind, args, kc);
 }
 

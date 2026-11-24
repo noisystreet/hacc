@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **331/331**、零 SKIP（`ctest -N` 实测 = 331；`make check` 的绿
+> `make check` **335/335**、零 SKIP（`ctest -N` 实测 = 335；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -31,7 +31,8 @@
 > 269→274→275→280→281→286→291→296→**301**（C32）→**302**（C34）→**303**（L7）→
 > **306**（recursion 的 frontend/PTX/形态三条 + KI-4 栈验收）→ **311**（三目 S-2 的
 > e2e 两条 + frontend/PTX/形态三条）→ **316**（自增/自减 S-3 的五条）→ **321**（二维数组 S-1
-> 的五条）→ **331**（S-5 指针相减 5 条 + S-4 range-for 5 条），与 `ctest -N` 实测一致。
+> 的五条）→ **331**（S-5 指针相减 5 条 + S-4 range-for 5 条）→ **335**（KI-3 红线 ②
+> 对齐诊断：位置 + 文案 + 正向防误报 + entry 形态，共 4 条），与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
 ---
@@ -390,7 +391,13 @@
       **KI-3**（`docs/known-issues.md`，含「为什么没修」与修复优先级）；
       **ADR 0008（Tensor Core 子集）** 已写入 `docs/adr/0008-tensor-core-subset.md`，
       **Status = Accepted（2026-10 批准）**。
-      **剩余**：仅可选的诊断增强（KI-3：对齐检查优先，warp-uniform 次之）。
+      **剩余**：~~仅可选的诊断增强（KI-3：对齐检查优先，warp-uniform 次之）~~
+      → ✅ **红线 ②（对齐）已于 2026-11-14 落地**：`check_wmma_data_alignment` +
+      `pointer_alignment`（「可证明才报错」，常量偏移走 `gcd(基址对齐, 偏移字节数)`）。
+      用例 `diag_wmma_misaligned.cu`（位置 + 文案双档）与 `wmma_align_ok.cu`（三种合法写法
+      不许误报）；两次反向验证：关掉检查 → 负向红、正向绿；把「证不出来」当错位 →
+      正向**与既有 `wmma.cu` 同时红**。make check **331 → 335**、零 SKIP。
+      **仍剩**：红线 ①（warp-uniform，需控制流分析）与 ③（fragment 传反，C 层已挡一部分）。
       **C4 已落地**（见 C4 条目）：`gpu_state` 探针把「无设备」与「初始化失败」分开，
       「初始化失败」现在返回 1 而非 77 —— A4 的数值防线不会再被静默 SKIP 掉：
       A/B 传反与 fragment 内部错位都编得过、只有数值错，数值断言是唯一防线。
