@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **340/340**、零 SKIP（`ctest -N` 实测 = 340；`make check` 的绿
+> `make check` **346/346**、零 SKIP（`ctest -N` 实测 = 346；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -33,7 +33,9 @@
 > e2e 两条 + frontend/PTX/形态三条）→ **316**（自增/自减 S-3 的五条）→ **321**（二维数组 S-1
 > 的五条）→ **331**（S-5 指针相减 5 条 + S-4 range-for 5 条）→ **335**（KI-3 红线 ②
 > 对齐诊断：位置 + 文案 + 正向防误报 + entry 形态，共 4 条）→ **340**（C16 补遗：
-> `__byte_perm` / `__funnelshift_l·r` 的 e2e + frontend + PTX + 形态，共 5 条），
+> `__byte_perm` / `__funnelshift_l·r` 的 e2e + frontend + PTX + 形态，共 5 条）→
+> **346**（C16 收尾：`atomicInc`/`atomicDec` 的 e2e build+run 2 条 + frontend/PTX/形态/ptxas 4 条，
+> 共 6 条），
 > 与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
@@ -1203,7 +1205,7 @@
       | `__ldg` **向量重载**（`float4` / `int4` / `uint4`） | ✅ **已完成**：hacc 侧**零改动**（load 宽度由 `expr->type` 决定），只加声明 + 用例。golden 追加 `ld.global.nc.v4` | 无 | A.4 |
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |
       | ~~`__byte_perm` / `__funnelshift_l`·`_r`~~ | ✅ **已完成（2026-11-14）**：`__byte_perm` → `llvm.nvvm.prmt` → 单条 `prmt.b32`；`__funnelshift_l/_r` → **内联汇编** `shf.{l,r}.wrap.b32`（`llvm.fshl/fshr.i32` 在 LLVM 19 NVPTX **不落单指令**，实测展开成 shl/shr/or 序列 —— 材料 `build/spike_c16/probe*.ptx`）。用例 `byte_perm_funnel.cu` + 形态断言（三条指令 + 不得有 `.extern .func`）；反向验证两次：`wrap`→`clamp` 注入 → 数值红在 shift=32/33 且形态红；`prmt` 的 x/y 交换 → 数值红、形态仍绿 | 已落地 |
-      | `atomicInc` / `atomicDec` | **`atomicrmw` 表达不了**环形计数（`old >= val ? 0 : old+1`），须 `llvm.nvvm.atomic.load.inc/dec.32` | 无 | A.1 |
+      | `atomicInc` / `atomicDec` | ✅ **已完成（2026-11-26）**。**原判断需订正**：LLVM 19 的 `atomicrmw` **有** `uinc_wrap`/`udec_wrap`，语义与 CUDA 一致；但 NVPTX 后端无指令选择，实测落 `atom.global.cas.b32` 重试循环。故走 `llvm.nvvm.atomic.load.inc/dec.32` → 单条 `atom.global.{inc,dec}.u32`。用例 `atomic_incdec.cu`；形态断言锁「**无 cas** + 无 `.extern .func`」；反向验证两次（intrinsic 互换 → 数值红/形态绿；退回 atomicrmw → 数值绿/形态红） | 已落地 | A.1 |
       | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | ✅ **已完成（C23）**：`make_*` 用 insertelement/insertvalue 直接构造聚合值（**不是函数调用**）；8 个类型已补进 coolrt 头 | **S3 ✅** 已兑现（值返回可翻译） | R5 / A.4 |
       | **`const` 聚合局部变量**（`const float3 v = ...`） | ✅ **已完成（C24）**：根因是 EDG 在成员访问上多插一个 `eok_class_rvalue_adjust`（恒等变换），左右值路径各加一条透传即可 | 无 | — |
       | 设备端 `__assertfail` | ✅ **已完成（C22，改用 `trap`）**：`cool_assert(expr)` 失败即 `trap; exit;`，host 侧 sync 拿到 719。**拿不到消息文本**，但失败即报错 | **S3 ✅** | R6 |

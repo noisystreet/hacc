@@ -41,6 +41,9 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
+// NVVM intrinsic 的枚举名（llvm.nvvm.*）；头名是 IntrinsicsNVPTX.h，不是 *NVVM*。
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
@@ -2901,7 +2904,8 @@ llvm::Value* try_translate_device_call(an_expr_node_ptr expr, KernelContext& kc)
 
 // 原子的语义操作。与 atomicrmw 的 BinOp 不是一一对应：Min/Max 要看符号性。
 // And/Or/Xor 是位运算，与符号性无关（PTX 均为 .b32）。
-enum class AtomicOp { Add, Sub, Exch, Min, Max, And, Or, Xor, Cas };
+// Inc/Dec 是环形计数，不进 atomicrmw 查表（见 emit_atomic_incdec）。
+enum class AtomicOp { Add, Sub, Exch, Min, Max, And, Or, Xor, Cas, Inc, Dec };
 
 struct AtomicBuiltinMapping {
     const char* builtin_name;
@@ -2914,7 +2918,8 @@ constexpr AtomicBuiltinMapping kAtomicBuiltins[] = {
     {"atomicExch", AtomicOp::Exch, 2}, {"atomicMin", AtomicOp::Min, 2},
     {"atomicMax", AtomicOp::Max, 2},   {"atomicCAS", AtomicOp::Cas, 3},
     {"atomicAnd", AtomicOp::And, 2},   {"atomicOr", AtomicOp::Or, 2},
-    {"atomicXor", AtomicOp::Xor, 2},
+    {"atomicXor", AtomicOp::Xor, 2},   {"atomicInc", AtomicOp::Inc, 2},
+    {"atomicDec", AtomicOp::Dec, 2},
 };
 
 const AtomicBuiltinMapping* find_atomic_builtin(const char* name) {
@@ -2980,6 +2985,44 @@ llvm::Align atomic_align_for(llvm::Type* ty) {
     return llvm::Align(bytes == 0 ? 1 : bytes);
 }
 
+// 环形计数算子（atomicInc / atomicDec）。语义上 atomicrmw 的 uinc_wrap / udec_wrap
+// 能表达，但 LLVM 19 的 NVPTX 后端没有对应指令选择 —— 实测展开成
+// atom.global.cas.b32 + 分支的重试循环（材料 build/spike_atomic/rmw.ptx），
+// 故单独走 nvvm intrinsic。
+bool is_ring_counter(AtomicOp op) {
+    return op == AtomicOp::Inc || op == AtomicOp::Dec;
+}
+
+// 实参个数必须严格匹配：少传会读到空指针，多传会静默丢弃后半个调用。
+// 抽成独立函数是为了不把 try_translate_atomic_call 的圈复杂度顶过门限 10
+// （加环形计数分支后它正好卡在 11 —— 按项目规矩「抽小函数，不设豁免」）。
+void require_atomic_arity(an_expr_node_ptr callee, const char* name, int arity,
+                          an_expr_node_ptr call_site) {
+    int argc = 0;
+    for (an_expr_node_ptr a = callee->next; a != nullptr; a = a->next) {
+        ++argc;
+    }
+    if (argc != arity) {
+        fail(std::string(name) + " 需要 " + std::to_string(arity) + " 个实参，实际 " +
+                 std::to_string(argc),
+             call_site->position);
+    }
+}
+
+// atomicInc / atomicDec → llvm.nvvm.atomic.load.{inc,dec}.32 →
+// 单条 atom.{global,}.{inc,dec}.u32（实测形态见 build/spike_atomic/nvvm*.ptx）。
+llvm::Value* emit_atomic_incdec(AtomicOp op, llvm::Value* addr, llvm::Value* val,
+                                KernelContext& kc) {
+    // LLVM 19 有 atomicrmw uinc_wrap / udec_wrap，语义与 CUDA 一致，但 NVPTX 后端没有
+    // 对应的指令选择 —— 实测展开成 CAS 重试循环（数值仍全对，只有形态断言能抓；
+    // 反向验证见 docs/TODO.md C16）。故走 nvvm intrinsic 落单条指令。
+    const llvm::Intrinsic::ID id = (op == AtomicOp::Inc) ? llvm::Intrinsic::nvvm_atomic_load_inc_32
+                                                         : llvm::Intrinsic::nvvm_atomic_load_dec_32;
+    // intrinsic 的指针参数是 anyptr：按地址自身类型声明，避免地址空间不匹配。
+    llvm::Function* fn = llvm::Intrinsic::getDeclaration(&kc.module, id, {addr->getType()});
+    return kc.builder.CreateCall(fn, {addr, val});
+}
+
 // 翻译原子内建调用；不是原子内建时返回 nullptr。
 llvm::Value* try_translate_atomic_call(an_expr_node_ptr expr, KernelContext& kc) {
     an_expr_node_ptr callee = expr->variant.operation.operands;
@@ -2996,16 +3039,8 @@ llvm::Value* try_translate_atomic_call(an_expr_node_ptr expr, KernelContext& kc)
         return nullptr;
     }
 
-    // 实参个数必须严格匹配：少传会读到空指针，多传会静默丢弃后半个调用。
-    int argc = 0;
-    for (an_expr_node_ptr a = callee->next; a != nullptr; a = a->next) {
-        ++argc;
-    }
-    if (argc != mapping->arity) {
-        fail(std::string(name) + " 需要 " + std::to_string(mapping->arity) + " 个实参，实际 " +
-                 std::to_string(argc),
-             expr->position);
-    }
+    // 实参个数必须严格匹配（抽成独立函数，见 require_atomic_arity）。
+    require_atomic_arity(callee, name, mapping->arity, expr);
 
     an_expr_node_ptr addr_expr = callee->next;
     llvm::Value* addr = translate_expr(addr_expr, kc);
@@ -3026,6 +3061,12 @@ llvm::Value* try_translate_atomic_call(an_expr_node_ptr expr, KernelContext& kc)
                                            llvm::AtomicOrdering::Monotonic);
         // cmpxchg 返回 {T, i1}；CUDA 的 atomicCAS 只返回旧值。
         return kc.builder.CreateExtractValue(pair, 0);
+    }
+
+    // 环形计数：语义上 atomicrmw 能表达（uinc_wrap/udec_wrap），但 NVPTX 后端会把它
+    // 展开成 CAS 重试循环，故改走 nvvm intrinsic（单指令）。
+    if (is_ring_counter(mapping->op)) {
+        return emit_atomic_incdec(mapping->op, addr, val, kc);
     }
     return kc.builder.CreateAtomicRMW(atomic_bin_op(mapping->op, val_ty, is_unsigned), addr, val,
                                       align, llvm::AtomicOrdering::Monotonic);

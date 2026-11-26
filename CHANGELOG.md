@@ -6,6 +6,30 @@
 
 ### Added
 
+- **环形计数器原子（C16 补遗收尾）：`atomicInc` / `atomicDec`**，跨仓同轮落地
+  （coolrt 只加两条声明）。**C16 表到此只剩已否决的 `printf` 一行。**
+
+  **立项假设被自己的 spike 推翻**：原计划写着「`atomicrmw` 表达不了
+  `old >= val ? 0 : old+1` 的环形语义，必须用 `llvm.nvvm.atomic.load.inc/dec.32`」。
+  实测（材料 `build/spike_atomic/`）：LLVM 19 的 `atomicrmw` **已有** `uinc_wrap` /
+  `udec_wrap`，`Instructions.h` 里的语义注释与 CUDA 一字不差。但它**不能直接用** ——
+  NVPTX 后端没有对应指令选择，PTX 里是 `atom.global.cas.b32` 加分支的重试循环；
+  改走 nvvm intrinsic 才是单条 `atom.global.{inc,dec}.u32`。
+  **一句话结论：语义上 atomicrmw 能表达，形态上不能。**
+
+  用例 `tests/golden/e2e/atomic_incdec.cu`，三层断言：竞争段 128 线程打同一地址、
+  上界远大于线程数（终值必须等于线程数）；环形 inc/dec 的**返回值与生效值逐次断言**
+  （序列错一位即暴露）；`old == val == 0` 边界专测 inc 判的是 `>=` 而非 `>`。
+  形态断言 `..._atomic_incdec_instr` 要求 `atom.global.inc.u32` + `atom.global.dec.u32`
+  同时命中，且**不得**出现 `atom.global.cas.b32` 与 `.extern .func`。
+  `make check` **340 → 346**。
+
+  **两次反向验证（结果互补，两条都值得记住）**：
+  ① 把 inc 的 intrinsic 换成 dec → **数值 9 条红、形态全绿**（PTX 里 inc/dec 两条指令
+  都在，只是绑错了语义 —— 同型映射错只有数值能抓）；
+  ② 把实现换回 `atomicrmw uinc_wrap` / `udec_wrap` → **数值全绿、只有形态红**
+  （CAS 循环的数值完全正确）。②正是「只做数值 e2e 等于没测形态」的又一次实证。
+
 - **字节选择与漏斗移位（C16 补遗）：`__byte_perm` / `__funnelshift_l` / `__funnelshift_r`**。
   三条都映射到**单条 PTX 指令**，跨仓同轮落地（coolrt 只加声明，纯头文件改动）。
 

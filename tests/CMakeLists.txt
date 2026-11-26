@@ -1508,6 +1508,39 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             endforeach()
         endif()
 
+        # C16 补遗 golden：atomicInc / atomicDec（环形计数器）→
+        # llvm.nvvm.atomic.load.{inc,dec}.32 → 单条 atom.global.{inc,dec}.u32。
+        # **必须同时断言「没有 atom.global.cas.b32」**：走 atomicrmw uinc_wrap 那条路
+        # 数值完全正确，只有形态能区分（build/spike_atomic/rmw.ptx 就是 CAS 重试循环）。
+        # 同理锁 `.extern .func` —— intrinsic 名字/类型写错时 llc 只会静默生成外部调用。
+        if(HACC_COOLRUNTIME_INCLUDE)
+            set(_ai_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cil")
+            set(_ai_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.ptx")
+            add_test(NAME golden_frontend_atomic_incdec
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_ai_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/atomic_incdec.cu")
+            add_test(NAME golden_device_il_to_ptx_atomic_incdec
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_ai_ptx}" "${_ai_cil}")
+            set_tests_properties(golden_device_il_to_ptx_atomic_incdec PROPERTIES
+                DEPENDS golden_frontend_atomic_incdec)
+            # 四条判据**同时**满足（AGENTS ⑤：同时满足而非任一命中）。
+            add_test(NAME golden_device_il_to_ptx_atomic_incdec_instr
+                COMMAND sh -c "grep -qF 'atom.global.inc.u32' \"$1\" && grep -qF 'atom.global.dec.u32' \"$1\" && ! grep -qF 'atom.global.cas.b32' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                          _ "${_ai_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_atomic_incdec_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic_incdec)
+            # ptxas 兜底：llc **不校验** intrinsic 名与类型，只有汇编器才报（C12 的教训）。
+            add_test(NAME golden_device_il_to_ptx_atomic_incdec_ptxas
+                COMMAND ptxas -arch=sm_80
+                        -o "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cubin"
+                        "${_ai_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ptxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic_incdec)
+        endif()
+
         # B9 golden：位运算符（& | ^ << >> ~）→ LLVM and/or/xor/shl/ashr/lshr → PTX。
         # 注意 PTX 断言里的 \bor\b：xor.b32 含子串 "or.b32"，不加词边界会误判
         # 「or 指令已生成」。~（eok_complement）不单独断言指令 —— LLVM 可能把它
@@ -1925,6 +1958,20 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             DEPENDS e2e_hacc_atomics_run_build
             SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "atomics OK")
+
+        # C16 补遗 e2e：atomicInc / atomicDec 编译 + 运行 + 三层数值校验
+        # （竞争不丢更新 / 环形序列逐次精确 / old == val 判 `>=` 而非 `>`）。
+        # 无可用 CUDA 设备时样例返回 77，测试框架按 SKIP 处理。
+        set(_e2e_ai_run_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec_run")
+        add_test(NAME e2e_hacc_atomic_incdec_run_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/atomic_incdec.cu"
+                    -o "${_e2e_ai_run_exe}")
+        add_test(NAME e2e_hacc_atomic_incdec_run
+            COMMAND "${_e2e_ai_run_exe}")
+        set_tests_properties(e2e_hacc_atomic_incdec_run PROPERTIES
+            DEPENDS e2e_hacc_atomic_incdec_run_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "atomicIncDec OK")
 
         # B9 e2e：位运算符编译 + 运行 + 数值校验。
         # 覆盖 4 种指令 + 有符号/无符号右移的区分（同一 bit 模式，两种结果）。
