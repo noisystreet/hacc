@@ -348,7 +348,9 @@
       真机 e2e 已验证调用链与指针参数传参。`make check` **168/168**。
 - [ ] **C11 表达力补遗（非阻塞）**：`__device__` 函数内联优化（目前 `-O0` 下每次真 `call`，
       NVPTX 的 call ABI 有寄存器保存开销，热路径可能需要 `alwaysinline`）；
-      `stmk_range_based_for` / `stmk_asm` / `stmk_coroutine` 仍未覆盖。
+      ~~`stmk_range_based_for`~~ **已随 C35 S-4 落地（2026-11-14）**；`stmk_asm` 仍未覆盖；
+      `stmk_coroutine` 判 **Non-Goal**（与 [coolruntime/docs/TODO.md](../../coolruntime/docs/TODO.md) §D 的「设备端 C++ 协程」一致，
+      不排期 —— 挂成待办会让清单虚胖，且与对端 Non-Goals 自相矛盾）。
       - ~~「递归的设备函数会生成 PTX 但 `ptxas` 会拒绝，可在前端提前报错」~~
         → **前提不成立，已实测推翻**：递归能正常跑（PTX 是真 `.func` + `call.uni`，
         sm_89 的硬件调用栈可执行），浅递归结果正确。**不做前端拦截** —— 递归合法，
@@ -368,7 +370,8 @@
         锁住 `call.uni`。
       **已完成（C11 前半）**：`&&` / `||`（含短路）与指针复合赋值 `p += i` / `p -= i`，
       见 CHANGELOG 与 `tests/golden/e2e/logical_ptr.cu`。
-      **剩余**：内联优化、`stmk_range_based_for` / `stmk_asm` / `stmk_coroutine`。
+      **剩余**：内联优化、`stmk_asm`。（`stmk_range_based_for` 已随 C35 S-4 落地；
+      `stmk_coroutine` 判 Non-Goal，不再挂在待办里。）
       ~~coolrt 封装 `coolDeviceSetLimit` 以便调大调用栈~~ —— ✅ **已完成**（2026-11-14）。
 - [x] **C12 MMA（Tensor Core）—— A1/A2/A4/A5 全部完成，ADR 0008 已批准**：方案见工作区根下
       `agent_space/mma-support-plan.md`（**不在仓库内、不提交**）；A0 spike 已通过
@@ -1213,8 +1216,9 @@
       2. ~~**`成员左值`**~~ —— ✅ **已完成（C18）**，254/254。做法是把成员访问统一成
          「成员地址」，左值/右值共用一套（向量走 GEP 第二下标，不需要
          insertelement 读-改-写）；
-      3. `stmk_range_based_for`（见 C11）：`translate_statement` 已是 `kStmtTable` 查表分派，
-         理论上「一个 handler + 表里一行」，正好验证该扩展点是否真如设计那样可扩展；
+      3. ~~`stmk_range_based_for`（见 C11）~~ —— ✅ **已完成（C35 S-4，2026-11-14）**。
+         原估「一个 handler + 表里一行」**实测不成立**：`__range/__begin/__end` 没有对应语句，
+         只有变量自己的 dynamic-init，后端得自己物化四处初始化（细节见 C35 S-4 条）；
       4. ~~三个 spike（S1/S2/S3，各自半天量级）~~ —— ✅ **已全部完成**（2026-11-14）。
          结论见下节，并已写回 [edg-il-reference.md](edg-il-reference.md) 与
          `coolruntime/docs/runtime-api-plan.md` §5。现在可以按结论给 R4 / R6 / R7
