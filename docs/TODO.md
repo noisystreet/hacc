@@ -70,14 +70,31 @@
 
 ## B. 一期接口 / 语义细节
 
-- [x] **B1 默认 `-arch` 的确定方式**：**已定——三级优先：显式 `-arch` → 查设备 → 回退默认 `sm_80`**。
+- [x] **B1 默认 `-arch` 的确定方式**：**已定——三级优先**（2026-11-26 修正：第 2 级原来是
+      「未给 `-arch` 就查设备」，**从未实现**，见下）。
       1. 用户显式 `-arch=sm_XY` → 直接用（最高优先级）。
-      2. 未给 `-arch` 且 `coolGetDeviceProperties` 成功 → 用设备 `major.minor` 映射为 `sm_XY`。
-      3. 未给 `-arch` 且查不到设备（无 GPU / 驱动不可用）→ **回退默认 `sm_80`**（Ampere），
-         并向 stderr 打印提示（非错误）：`hacc: 未指定 -arch 且未检测到设备，回退默认 sm_80（可用 -arch=sm_XY 覆盖）`。
-      - **编译期查设备是「尽力而为」**：查失败**不报错**，仅降级到默认 + 提示，保证无卡机器/CI 也能编译
-        （对齐方案 §11「无 GPU 时用例可跳过而非失败」）。
-      - `sm_XY` → NVPTX `-mcpu=sm_XY` + 对应 PTX ISA 版本（方案 §6.1）。方案 §7 检查项 3 已同步。
+      2. `-arch=native` → **探测本机设备**（`dlopen("libcuda.so.1")` + `cuDeviceGetAttribute`，
+         见 `src/support/cuda_arch.cpp`），映射为 `sm_XY`。探测失败**报错退出**（显式要了就别静默降级）。
+      3. 未指定 `-arch` → **回退默认 `sm_80`**，并向 stderr 打印提示。
+      - **为什么第 2 级从「自动查」改成「`native` 显式请求」**：B7 要求「同一源码 → 同一产物，
+        保证 golden 回归可复现」。自动探测会让同一份源码在不同机器上产出不同 PTX，而下游
+        （如 coblas）会把 PTX **内嵌进库分发** —— 构建机环境会悄悄混进产物。写成 `native`
+        把选择变成显式的。代价是「有卡但不给 `-arch` 时仍是 sm_80」，所以第 3 级的**提示变得必须**。
+      - **历史：第 2 级与第 3 级的提示此前都不存在**（2026-11-26 查清）。`pipeline.hpp` 里
+        `arch = "sm_80"` 是**硬编码默认值**，`hacc/src` 全仓没有查设备的代码（hacc 不链 coolrt），
+        也没有任何回退提示。后果是**所有人都在不知情地用 sm_80 编**，而 sm_80 的 PTX 在新卡上
+        照样能跑 —— 340 个测试、bench、coblas 全套都是绿的。**是被 coblas 新加的
+        `coblasGetProperty(COBLAS_PROPERTY_COMPILED_SM)` 查出来的**（那个小功能当天立功）。
+      - **本机实测**：`-arch=native` → `sm_89`（RTX 4060）；未指定 → sm_80 + 提示；
+        `CUDA_VISIBLE_DEVICES=""` 时 `-arch=native` → rc=2 且不产生产物。
+      - **性能实测：换成 sm_89 后 coblas 的 SGEMM/HGEMM 各档差异 <0.2%**（四个尺寸两两对比）。
+        也就是说这次修的是**正确性与可观测性，不是性能** —— 现有内核是朴素的 CUDA core /
+        wmma m16n16k16 实现，没用到 sm_89 特有指令。**别指望换 arch 提速**，以后真要用
+        tf32 / async copy / 更大 mma 形状时才回来受益。
+      - ⚠️ `docs/compiler-implementation-plan.md` §7 检查项 3 与实际不符（该文档**需人工批准**，
+        本轮未改）：它写的是「回退默认 sm_80 并提示，编译期查设备为尽力而为」，而实际上查设备
+        是 `-arch=native` 显式触发。**需人工批准后同步**。
+      - `sm_XY` → NVPTX `-mcpu=sm_XY` + 对应 PTX ISA 版本（方案 §6.1）。
 - [x] **B2 内核名 / mangling 规则**：**已定——`extern "C"` 直用原名；C++ 链接用 Itanium ABI mangling + `_hacc_k_` 前缀**。
       - `extern "C" __global__ void foo(...)` → 符号名 **`foo`**（原名，不加前缀；符合 `extern "C"` 语义）。
       - `__global__ void foo(...)`（C++ 链接）→ **`_hacc_k_<Itanium-mangled>`**，如 `_hacc_k__Z3foov`。

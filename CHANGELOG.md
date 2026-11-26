@@ -6,6 +6,33 @@
 
 ### Added
 
+- **`-arch=native` + 未指定 `-arch` 时的提示**（B1 的补完，2026-11-26）。
+  **此前 B1 的「三级优先」只实现了一级半**：`pipeline.hpp` 里 `arch = "sm_80"` 是硬编码默认值，
+  全仓**没有**查设备的代码（hacc 不链 coolrt），回退提示也没实现。于是**所有人都在不知情地
+  用 sm_80 编**，而 sm_80 的 PTX 在更新的卡上照样能跑 —— 340 个测试、bench 全绿，只是用不到
+  本机架构的编译目标级优化。
+
+  现在：
+  - `-arch=native` → `dlopen("libcuda.so.1")` + `cuInit` / `cuDeviceGet` /
+    `cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR|MINOR)` 探测，映射为 `sm_XY`。
+    **不引入构建期 CUDA 依赖**（不 include `<cuda.h>`，属性编号 75/76 直接写死并注明出处），
+    所以没装 Toolkit / 没驱动的机器照样能构建。探测失败**报错退出**，不静默降级。
+  - 未指定 `-arch` → 仍用 `sm_80`，但**现在会打印一行提示**（B1 要求过、此前没做）。
+  - 第 2 级从「未指定就自动查」改成「`native` 显式请求」：B7 要求同一源码产出同一 PTX
+    （golden 可复现），自动探测会把构建机环境悄悄混进产物 —— 下游 coblas 会把 PTX
+    内嵌进库分发。代价是「有卡但不给 `-arch` 时仍用 sm_80」，所以那条提示变得必须。
+
+  **本机实测**：`-arch=native` → `sm_89`；未指定 → sm_80 + 提示；
+  `CUDA_VISIBLE_DEVICES=""`（无可用设备）时 `-arch=native` → rc=2、不产生产物。
+  `make check-strict` **346/346、零 SKIP**（新增的 stderr 提示不影响任何既有用例）。
+
+  **性能实测：无变化**。coblas 换成 sm_89 后 SGEMM/HGEMM 各尺寸差异 <0.2% —— 现有内核是
+  朴素的 CUDA core / wmma m16n16k16 实现，没用到 sm_89 特有指令。这次修的是**正确性与
+  可观测性**，别指望换 arch 提速。
+
+  > 这条是**被下游查出来的**：coblas 新加的 `coblasGetProperty(COBLAS_PROPERTY_COMPILED_SM)`
+  > 把内嵌 PTX 的 `.target` 暴露出来，一眼看到 sm_80 ≠ 设备 sm_89。
+
 - **环形计数器原子（C16 补遗收尾）：`atomicInc` / `atomicDec`**，跨仓同轮落地
   （coolrt 只加两条声明）。**C16 表到此只剩已否决的 `printf` 一行。**
 

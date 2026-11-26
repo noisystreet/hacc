@@ -34,12 +34,16 @@ add_library(hacc_support STATIC
     src/support/version.cpp
     src/support/process.cpp
     src/support/toolchain.cpp
+    src/support/cuda_arch.cpp
     src/host/launch_rewrite.cpp
     src/host/stub_gen.cpp
 )
 target_include_directories(hacc_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(hacc_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(hacc_support PRIVATE HACC_VERSION_STRING="${PROJECT_VERSION}")
+# cuda_arch.cpp 用 dlopen 探设备架构（**不**引入构建期 CUDA 依赖）。
+# glibc 2.34+ 的 dl* 已并入 libc，但显式链 ${CMAKE_DL_LIBS} 才能在更老的发行版上构建。
+target_link_libraries(hacc_support PUBLIC ${CMAKE_DL_LIBS})
 
 # hacc：命令行驱动（对标 nvcc）—— 选项解析 / 阶段编排 / 子进程调度。
 add_executable(hacc src/driver/main.cpp src/driver/pipeline.cpp)

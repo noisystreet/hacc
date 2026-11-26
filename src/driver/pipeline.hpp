@@ -39,8 +39,10 @@ struct PipelineOptions {
     //                    于是所有 path 推导（`<stem>.hacc.*`）天然按 TU 分开。
     std::string input_path;
     std::vector<std::string> input_paths;
-    std::string output_path;                // 输出（-o）：PTX 或可执行文件
-    std::string arch = "sm_80";             // -arch=sm_XX
+    std::string output_path;  // 输出（-o）：PTX 或可执行文件
+    // `-arch` 的**原始取值**：空 = 未指定（run 前由 support::resolve_arch 定成 sm_80 并提示），
+    // "native" = 探测本机设备，其它 = 显式 sm_XY 原样透传。见 support/cuda_arch.hpp。
+    std::string arch;
     EmitMode emit = EmitMode::Exe;          // 产物模式
     bool keep = false;                      // -keep / --keep：保留中间产物
     std::string keep_dir;                   // --keep-dir：中间产物目录（空 = 当前工作目录）

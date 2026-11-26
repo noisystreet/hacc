@@ -7,6 +7,7 @@
 #include <string>
 
 #include "driver/pipeline.hpp"
+#include "support/cuda_arch.hpp"
 #include "support/version.hpp"
 
 namespace {
@@ -27,7 +28,7 @@ constexpr const char* kUsage =
     "  --emit=ptx      止于 PTX（对齐 nvcc -ptx）\n"
     "  --emit=il       止于 EDG IL（观测用）\n"
     "  --emit=host     止于 host 源（拼桩之前，观测用）\n"
-    "  -arch=sm_XX     目标架构（默认 sm_80）\n"
+    "  -arch=sm_XX     目标架构；-arch=native 探测本机设备（未指定时用 sm_80 并提示）\n"
     "  -keep, --keep   保留中间产物（默认成功即删；失败始终保留并列出）\n"
     "  --keep-dir <d>  中间产物目录（默认当前工作目录）\n"
     "                  命名：<stem>.hacc.il（EDG IL） \n"
@@ -182,6 +183,33 @@ int parse_args(int argc, char** argv, Options* out) {
     return -1;  // 继续执行
 }
 
+// 参数层面的前置校验 + `-arch` 解析。返回 0 表示继续，非 0 为应直接返回的退出码。
+// 抽出来是为了把 main 的 CCN 留回门限内（这里本来有 4 个早退分支）。
+int prepare_before_run(Options* o) {
+    if (o->pipeline.input_paths.empty() && o->pipeline.input_path.empty()) {
+        std::fprintf(stderr, "hacc: 缺少输入文件。用 -h 查看用法。\n");
+        return 2;
+    }
+    if (o->pipeline.output_path.empty()) {
+        std::fprintf(stderr, "hacc: 缺少输出文件（-o）。用 -h 查看用法。\n");
+        return 2;
+    }
+    // 显式给空值视为错误：静默回退到 g++ 会让「我明明指定了 clang++」变成难查的谜团。
+    if (o->host_cxx_given && o->pipeline.host_cxx.empty()) {
+        std::fprintf(stderr, "hacc: --host-cxx 需要非空路径。用 -h 查看用法。\n");
+        return 2;
+    }
+    // 解析 `-arch`（B1 三级优先）：空 → sm_80 + stderr 提示；`native` → 探测本机设备；
+    // 显式 sm_XY → 原样透传。**显式要了 native 却探测失败就报错退出**，不静默降级 ——
+    // 「静默用 sm_80」正是本轮要修的那个毛病（此前它连提示都没有）。
+    std::string arch_error;
+    if (!hacc::support::resolve_arch(&o->pipeline.arch, &arch_error)) {
+        std::fprintf(stderr, "hacc: %s\n", arch_error.c_str());
+        return 2;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -196,18 +224,9 @@ int main(int argc, char** argv) {
         return parse_rc;
     }
 
-    if (o.pipeline.input_paths.empty() && o.pipeline.input_path.empty()) {
-        std::fprintf(stderr, "hacc: 缺少输入文件。用 -h 查看用法。\n");
-        return 2;
-    }
-    if (o.pipeline.output_path.empty()) {
-        std::fprintf(stderr, "hacc: 缺少输出文件（-o）。用 -h 查看用法。\n");
-        return 2;
-    }
-    // 显式给空值视为错误：静默回退到 g++ 会让「我明明指定了 clang++」变成难查的谜团。
-    if (o.host_cxx_given && o.pipeline.host_cxx.empty()) {
-        std::fprintf(stderr, "hacc: --host-cxx 需要非空路径。用 -h 查看用法。\n");
-        return 2;
+    const int prep_rc = prepare_before_run(&o);
+    if (prep_rc != 0) {
+        return prep_rc;
     }
 
     const hacc::driver::PipelineResult r = hacc::driver::run_pipeline(o.pipeline);
