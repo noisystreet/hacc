@@ -231,6 +231,28 @@
 
 ### Fixed
 
+- **PTX 形态兜底测试不再依赖 `PATH`，也不再可能「静默消失」**（2026-11-27）。
+  `golden_device_il_to_ptx_atomic_incdec_ptxas` 原本直接写裸 `ptxas`：命令名解析发生在
+  **运行期**，找不到时 ctest 把测试标成 **`Not Run`**（既不是 FAIL 也不是 SKIP），真正原因
+  `Could not find executable ptxas` 只出现在 `--output-on-failure` 里 —— 其余 345 条照常绿，
+  极易被误读成代码回归（本轮是提交时被 pre-commit 拦下才发现）。
+
+  现在 `tests/CMakeLists.txt` 顶部统一 `find_program(HACC_PTXAS_EXECUTABLE ptxas HINTS
+  /usr/local/cuda/bin $ENV{CUDA_HOME}/bin $ENV{CUDA_PATH}/bin)`，所有 ptxas 测试走
+  `hacc_add_ptxas_test()`：找到就用**绝对路径**汇编（本机实测：不把 CUDA 加进 `PATH` 也命中
+  `/usr/local/cuda/bin/ptxas`）；找不到则在配置期 `message(WARNING)` 打出补法，并注册一条
+  **显式 SKIP**（`exit 77` + `SKIP_RETURN_CODE 77`）。
+
+  **顺带修掉同类隐患**：`golden_device_ptx_wmma_ptxas` 原本是「找不到 ptxas 就不注册」，
+  在没 toolkit 的机器上会**静默消失**（总数少一条，而 `check-strict` 靠 `grep ***Skipped`
+  计数，抓不到「凭空消失」）。现在两条走同一 helper。
+
+  **两个门禁的语义差别（一并验证）**：`make check` 允许 SKIP（打印 `⚠ 2 个测试被 SKIP`）；
+  `make check-strict` 判失败（`✗ 2 个测试被 SKIP`，退出码 2）。
+  **反向验证**：注入 `-DHACC_PTXAS_EXECUTABLE=`（空值；**`-NOTFOUND` 不行** —— CMake 对
+  NOTFOUND 会重新搜索，`make` 的 configure 步骤会把它自愈回「找到」，第一次注入就是这么
+  假绿的）→ 两条变 `***Skipped`、`check-strict` 退出码 2 → 回滚 → `346/346` 零 SKIP、退出码 0。
+
 - **`--emit=module` 不再在构建目录留下 `<stem>.ptx`**。module 模式内部会先产 PTX
   再读它渲染 `.cpp`，但清理列表 `intermediates_for` 走了 `emit != Exe` 的早返回，
   只清了 IL。补上 module 分支，把 PTX 一并删掉（实测曾在 `build/` 下逐次堆积）。

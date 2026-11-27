@@ -117,6 +117,24 @@ PATH=/usr/local/cuda/bin:$PATH git commit ...   # pre-commit 的 project check �
 （hacc C12 的教训：`vote.*` / `activemask` 名字写错不报错，静默变成外部函数调用），
 ptxas 是唯一一道汇编器级校验关。把它降级成 SKIP，等于悄悄去掉一档门禁。
 
-**长期修法（未做，待定）**：CMake 侧 `find_program(PTXAS ptxas)`，配置期找不到就
-在**配置阶段**打醒目提示，并把该测试登记为 SKIP——不要留给运行期报 `Not Run`。
-若采用，必须同时在 `make check-strict` 里让这种 SKIP 判失败，否则「零 SKIP」的口径会被稀释。
+**已治本（2026-11-27）**：`tests/CMakeLists.txt` 顶部统一
+`find_program(HACC_PTXAS_EXECUTABLE ptxas HINTS /usr/local/cuda/bin $ENV{CUDA_HOME}/bin
+$ENV{CUDA_PATH}/bin)`，所有 ptxas 形态测试走同一个 helper `hacc_add_ptxas_test()`：
+
+- **找到**（本机实测：不把 CUDA 加进 `PATH` 也能命中 `/usr/local/cuda/bin/ptxas`）→ 用
+  **绝对路径**汇编，不再依赖运行期的命令名解析；
+- **找不到** → 配置期 `message(WARNING)` 打出补法，并注册一条**显式 SKIP**
+  （`exit 77` + `SKIP_RETURN_CODE 77`）。**不再是 `Not Run`，也不是「悄悄不注册」** ——
+  后者会让测试总数变少，而 `check-strict` 靠 `grep ***Skipped` 计数，抓不到「凭空消失」。
+
+**两个门禁的语义差别（一并验证过）**：`make check` 允许 SKIP（打印 `⚠ 2 个测试被 SKIP`，
+无 toolkit 的机器必须能跑）；`make check-strict` 判失败（`✗ 2 个测试被 SKIP`，退出码 2）。
+
+**反向验证（AGENTS ②）**：注入 `-DHACC_PTXAS_EXECUTABLE=`（**空值**；`-NOTFOUND` **不行** ——
+CMake 对 NOTFOUND 值会重新搜索，而 `make` 的 configure 步骤会把它自愈回「找到」，第一次注入
+就是这么假绿的）→ 两条测试变 `***Skipped`、`check-strict` 退出码 2 → 回滚（`-U` 清缓存）→
+`346/346` 零 SKIP、退出码 0。
+
+**顺带修掉的同类隐患**：`golden_device_ptx_wmma_ptxas` 原本是「找不到 ptxas 就不注册」，
+在没装 toolkit 的机器上会**静默消失**（总数少一条，`check-strict` 也抓不到）。现在与另一条
+走同一 helper，缺工具时变显式 SKIP。

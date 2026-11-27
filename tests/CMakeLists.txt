@@ -3,6 +3,44 @@
 # M0 骨架：先接 unit 与 CLI 冒烟；golden/e2e 待编译链路（coolfe++/coolicc）接入后再加，
 # 且 e2e 需在无 GPU / 无 PTX JIT 环境可跳过（见方案 §11）。
 
+# ---- ptxas：所有「PTX 形态兜底」测试的统一入口 ----
+#
+# 为什么不能直接写裸 `ptxas`：命令名解析发生在**运行期**，ctest 找不到时把测试标成
+# `Not Run`（既不是 FAIL 也不是 SKIP），真正的原因 `Could not find executable ptxas`
+# 只出现在 --output-on-failure 里 —— 其余几百条照常绿、只有一条 Not Run，极易被误读成
+# 代码回归。见 docs/dev-environment.md §3（2026-11-27 实测）。
+#
+# 为什么 HINTS 里带 /usr/local/cuda*/bin：本机常见「装了 CUDA toolkit 但它的 bin 不在
+# PATH」——GPU e2e 照样能跑，因为驱动侧的 libcuda.so 与 toolkit 的 bin 是两回事。
+# 而 ptxas 是**唯一**校验 intrinsic 名与类型的关口（llc 不校验，C12 的教训），
+# 能找就必须找到。这里只决定测试用哪个汇编器，不进产物，不违反 B7 的「同一源码同一产物」。
+find_program(HACC_PTXAS_EXECUTABLE ptxas
+    HINTS /usr/local/cuda/bin "$ENV{CUDA_HOME}/bin" "$ENV{CUDA_PATH}/bin")
+
+if(NOT HACC_PTXAS_EXECUTABLE)
+    message(WARNING
+        "未找到 ptxas（CUDA toolkit 的汇编器）：PTX 形态兜底测试会登记为 SKIP。\n"
+        "  后果：intrinsic 名/类型拼错不会被汇编器级校验拦住。\n"
+        "  补法：把 CUDA 的 bin 加进 PATH，或 -DHACC_PTXAS_EXECUTABLE=/path/to/ptxas。\n"
+        "  说明：docs/dev-environment.md §3")
+else()
+    message(STATUS "hacc: ptxas = ${HACC_PTXAS_EXECUTABLE}")
+endif()
+
+# 找到就真汇编；找不到就**注册一条显式 SKIP 测试**（返回 77），而不是「不注册」——
+# 不注册会让测试总数悄悄变少，而 Makefile 的 check-strict 靠 `grep ***Skipped` 计数，
+# 抓不到「凭空消失」，等于门禁无声失效。这正是本条要治的病。
+function(hacc_add_ptxas_test test_name ptx_in ptx_out)
+    if(HACC_PTXAS_EXECUTABLE)
+        add_test(NAME ${test_name}
+            COMMAND "${HACC_PTXAS_EXECUTABLE}" -arch=sm_80 -o "${ptx_out}" "${ptx_in}")
+    else()
+        add_test(NAME ${test_name}
+            COMMAND sh -c "echo 'SKIP: 未找到 ptxas（CUDA toolkit 汇编器），跳过 PTX 形态兜底'; echo '  补法：把 CUDA 的 bin 加进 PATH，见 docs/dev-environment.md §3'; exit 77")
+    endif()
+    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+
 add_executable(test_version unit/test_version.cpp)
 target_link_libraries(test_version PRIVATE hacc_support)
 add_test(NAME unit_version COMMAND test_version)
@@ -1533,10 +1571,8 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             set_tests_properties(golden_device_il_to_ptx_atomic_incdec_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic_incdec)
             # ptxas 兜底：llc **不校验** intrinsic 名与类型，只有汇编器才报（C12 的教训）。
-            add_test(NAME golden_device_il_to_ptx_atomic_incdec_ptxas
-                COMMAND ptxas -arch=sm_80
-                        -o "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cubin"
-                        "${_ai_ptx}")
+            hacc_add_ptxas_test(golden_device_il_to_ptx_atomic_incdec_ptxas
+                "${_ai_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cubin")
             set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic_incdec)
         endif()
@@ -1607,15 +1643,11 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "wmma\\.store\\.d\\.sync\\.aligned\\.row\\.m16n16k16\\.f32")
             set_tests_properties(golden_device_il_to_ptx_wmma_instr PROPERTIES
                 DEPENDS golden_device_il_to_ptx_wmma)
-            # ptxas 汇编（机器上没装 CUDA toolkit 时跳过，不阻塞 CI）。
-            find_program(HACC_PTXAS_EXECUTABLE ptxas)
-            if(HACC_PTXAS_EXECUTABLE)
-                add_test(NAME golden_device_ptx_wmma_ptxas
-                    COMMAND "${HACC_PTXAS_EXECUTABLE}" -arch=sm_80
-                            -o "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma.cubin" "${_wm_ptx}")
-                set_tests_properties(golden_device_ptx_wmma_ptxas PROPERTIES
-                    DEPENDS golden_device_il_to_ptx_wmma)
-            endif()
+            # ptxas 汇编（未找到工具时登记为 SKIP，不阻塞没装 toolkit 的机器）。
+            hacc_add_ptxas_test(golden_device_ptx_wmma_ptxas
+                "${_wm_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma.cubin")
+            set_tests_properties(golden_device_ptx_wmma_ptxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_wmma)
 
             # C12 / MMA e2e（A4）：单 warp 的 D = A×B + C 与 CPU 参考比对。
             # 无可用设备时样例返回 77，按 SKIP 处理；缓冲由 coolMalloc 分配（256B 对齐 ≥ 32B）。
