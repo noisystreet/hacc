@@ -73,3 +73,50 @@ M4 阶段本轮修掉三个缺陷，**全部属于 golden 文本断言抓不到�
 > 不要只靠 golden 文本断言。
 
 同类但属于**未修复**的缺陷（wmma 三条红线、递归深度上限等）见 [known-issues.md](known-issues.md)。
+
+---
+
+## 3. `ptxas` 必须可执行 —— 否则形态测试报 `Not Run`，不是失败
+
+**症状**（2026-11-27 实测）：`make check` 报一条失败，其余 345 条全绿：
+
+```text
+244 - golden_device_il_to_ptx_atomic_incdec_ptxas (Not Run)
+```
+
+只有加上 `--output-on-failure` 才看得到真正原因：
+
+```text
+Could not find executable ptxas
+Unable to find executable: ptxas
+```
+
+**根因**：`tests/CMakeLists.txt` 里 ptxas 形态测试的命令写的是裸 `ptxas`
+（`COMMAND ptxas -arch=sm_80 -o ...`），完全依赖 `PATH`。本机 `ptxas` 装在
+`/usr/local/cuda/bin/ptxas`（CUDA 13.4），该目录**不在 `PATH`** 里。
+不是代码回归，是环境缺一项。
+
+**为什么容易误判**（三条都实际踩过）：
+
+1. 报错文本是 ctest 的 `Not Run`，夹在 346 条测试输出中间，读起来像「测试自己坏了」，
+   而真正的信息「找不到可执行文件」被挡在 `--output-on-failure` 后面；
+2. **`nvidia-smi` 正常、CUDA 运行期能跑 ≠ toolkit 的 `bin` 在 `PATH`** —— 驱动侧的
+   `libcuda.so` 与 toolkit 的 `bin` 是两回事，§1 那套 uvm 检查查不出这个；
+3. 只有依赖 ptxas 的少数用例受影响，其它全绿，容易被当成偶发、重跑一次「好像又好了」。
+
+**处置**（**不是** `git commit --no-verify`）：
+
+```sh
+PATH=/usr/local/cuda/bin:$PATH make check
+PATH=/usr/local/cuda/bin:$PATH git commit ...   # pre-commit 的 project check 也要它
+```
+
+判据：该测试转 `Passed`，`make check` 回到 **346/346**、零 SKIP。
+
+**为什么不能改成「找不到 ptxas 就跳过」**：`llc` **不校验** intrinsic 名与类型
+（hacc C12 的教训：`vote.*` / `activemask` 名字写错不报错，静默变成外部函数调用），
+ptxas 是唯一一道汇编器级校验关。把它降级成 SKIP，等于悄悄去掉一档门禁。
+
+**长期修法（未做，待定）**：CMake 侧 `find_program(PTXAS ptxas)`，配置期找不到就
+在**配置阶段**打醒目提示，并把该测试登记为 SKIP——不要留给运行期报 `Not Run`。
+若采用，必须同时在 `make check-strict` 里让这种 SKIP 判失败，否则「零 SKIP」的口径会被稀释。
