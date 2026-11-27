@@ -6,6 +6,27 @@
 
 ### Added
 
+- **`cp.async`（sm_80+）：全局 → shared 的异步拷贝**（2026-11-27，为 coblas 的 double buffering 立项）。
+
+  三条内建 `__pipeline_memcpy_async` / `__pipeline_commit` / `__pipeline_wait_prior`
+  （声明在 coolrt 的 `device_builtins.h`，两侧同轮落地）。
+
+  **两条实测（材料 `build/spike_cpasync/`）**：
+
+  - `llvm.nvvm.cp.async.{ca,cg}.shared.global.{4,8,16}` 落**单条** `cp.async` 指令；
+  - **`commit_group` / `wait_group` / `wait_all` 的 intrinsic 不落指令** —— 存在、能过
+    verifier、llc 退出码 0，但 PTX 里是 `.extern .func` + `call.uni`（未定义外部调用）。
+    与 S1 的 `vote.*` 名字写错同型陷阱：**「intrinsic 存在」≠「后端有指令选择」**。
+    所以这两条走**内联汇编**（全仓第 3 处，前两处 bar.red / shf）。
+
+  长度只认 **4 / 8 / 16 且必须是编译期常量**，否则 fail loud —— 不静默降级成同步拷贝
+  （那会制造「以为在异步」的性能假象）。地址空间：dst 补 `addrspace(3)`、src 补
+  `addrspace(1)`，实参已在该空间时是 no-op。
+
+  **测试 7 条**（`make check` 346 → **353**）：负向诊断 + frontend/PTX/形态/ptxas + e2e build/run。
+  形态断言要求「三条指令都在 **且** 无 `.extern .func`」。**反向验证两次**：
+  宽度恒为 `.4` → **数值红、形态绿**（证明双档互补）；不发 wait → **形态红 + 数值红**。
+
 - **`-arch=native` + 未指定 `-arch` 时的提示**（B1 的补完，2026-11-26）。
   **此前 B1 的「三级优先」只实现了一级半**：`pipeline.hpp` 里 `arch = "sm_80"` 是硬编码默认值，
   全仓**没有**查设备的代码（hacc 不链 coolrt），回退提示也没实现。于是**所有人都在不知情地

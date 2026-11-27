@@ -451,6 +451,13 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                         "$<TARGET_FILE:hacc>"
                         "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_bad_op.cu"
                         "${HACC_COOLRUNTIME_INCLUDE}" "不支持的运算符 \",\"")
+            # cp.async 的长度只能是 4 / 8 / 16：不合规必须**编译期报错**，
+            # 不能静默降级成同步拷贝 —— 那会制造「以为在异步」的性能假象。
+            add_test(NAME diag_cp_async_bad_size
+                COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diag_fail.sh"
+                        "$<TARGET_FILE:hacc>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/diag_cp_async_bad_size.cu"
+                        "${HACC_COOLRUNTIME_INCLUDE}" "长度只能是 4 / 8 / 16")
         endif()
 
         # P6 R5：向量构造 make_*（聚合值返回 → insertvalue 链，不是函数调用）。
@@ -1575,6 +1582,33 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 "${_ai_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cubin")
             set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic_incdec)
+
+            # cp.async（sm_80+）：全局 → shared 的异步拷贝。
+            # 判据有两条：三条指令都在，且**没有 `.extern .func`** —— LLVM 的
+            # commit/wait intrinsic 不落指令、会静默变成外部调用（spike 实测），
+            # 只有这条否定断言能抓住「看起来对、其实没发射」的假实现。
+            set(_cp_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_cp_async.cil")
+            set(_cp_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_cp_async.ptx")
+            add_test(NAME golden_frontend_cp_async
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_cp_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/cp_async.cu")
+            add_test(NAME golden_device_il_to_ptx_cp_async
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_cp_ptx}" "${_cp_cil}")
+            set_tests_properties(golden_device_il_to_ptx_cp_async PROPERTIES
+                DEPENDS golden_frontend_cp_async)
+            add_test(NAME golden_device_il_to_ptx_cp_async_instr
+                COMMAND sh -c "grep -qF 'cp.async.ca.shared.global' \"$1\" && grep -qF 'cp.async.commit_group' \"$1\" && grep -qF 'cp.async.wait_group' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                          _ "${_cp_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_cp_async_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_cp_async)
+            # ptxas 兜底（统一入口见文件顶部的 hacc_add_ptxas_test）。
+            hacc_add_ptxas_test(golden_device_il_to_ptx_cp_async_ptxas
+                "${_cp_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_cp_async.cubin")
+            set_tests_properties(golden_device_il_to_ptx_cp_async_ptxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_cp_async)
         endif()
 
         # B9 golden：位运算符（& | ^ << >> ~）→ LLVM and/or/xor/shl/ashr/lshr → PTX。
@@ -1976,6 +2010,19 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             DEPENDS e2e_hacc_threadfence_run_build
             SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "threadfence OK")
+
+        # cp.async e2e：三档宽度（4 / 8 / 16）+ commit/wait 的数值验证。
+        # 无可用 CUDA 设备时样例返回 77，测试框架按 SKIP 处理。
+        set(_e2e_cp_run_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_cp_async_run")
+        add_test(NAME e2e_hacc_cp_async_run_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/cp_async.cu"
+                    -o "${_e2e_cp_run_exe}")
+        add_test(NAME e2e_hacc_cp_async_run
+            COMMAND "${_e2e_cp_run_exe}")
+        set_tests_properties(e2e_hacc_cp_async_run PROPERTIES
+            DEPENDS e2e_hacc_cp_async_run_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "cpAsync OK")
 
         # M4.4 e2e：原子内建编译 + 运行 + 竞争正确性校验。
         # 128 线程并发打同一地址，断言累加值恰好等于线程数（非原子实现会丢更新）。

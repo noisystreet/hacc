@@ -2359,6 +2359,145 @@ llvm::Value* try_translate_int_call(an_expr_node_ptr expr, KernelContext& kc) {
 }
 
 // ---------------------------------------------------------------------------
+// cp.async（sm_80+）：全局 → shared 的**异步**拷贝（double buffering 的地基）
+// ---------------------------------------------------------------------------
+// 三条内建：__pipeline_memcpy_async / __pipeline_commit / __pipeline_wait_prior。
+//
+// **两条实测（spike 材料 hacc/build/spike_cpasync/，llc 19.1.7 + sm_80）**：
+//   1. `llvm.nvvm.cp.async.{ca,cg}.shared.global.{4,8,16}` 落**单条** cp.async 指令；
+//   2. **`commit_group` / `wait_group` / `wait_all` 的 intrinsic 不落指令** —— 会退化成
+//      `.extern .func` + `call.uni`（未定义外部调用，只有 ptxas 才报）。与当年 `vote.*`
+//      那个坑同型：写错不报错，静默生成外部调用。所以这两条走**内联汇编**，
+//      与本仓 shf / bar.red 同一手法。**判据是 PTX 里没有 `.extern .func`。**
+//
+// 地址空间：cp.async 要求 dst 在 shared(3)、src 在 global(1)。实参已是对应空间的指针
+// 就直接用（`__shared__` 数组、内核指针参数都满足）；否则补一次 addrspacecast ——
+// 与 __ldg 同思路：不依赖「实参恰好是那个空间」这个实现细节。
+//
+// 长度只支持 4 / 8 / 16 且必须是**编译期常量**：不合规一律 fail loud，
+// 不静默降级成同步拷贝（否则用户以为在异步，实际卡在同步拷贝上，性能假象更难查）。
+
+enum class CpAsyncBuiltin { MemcpyAsync, Commit, WaitPrior };
+
+bool lookup_cp_async(const char* name, CpAsyncBuiltin& out) {
+    if (std::strcmp(name, "__pipeline_memcpy_async") == 0) {
+        out = CpAsyncBuiltin::MemcpyAsync;
+        return true;
+    }
+    if (std::strcmp(name, "__pipeline_commit") == 0) {
+        out = CpAsyncBuiltin::Commit;
+        return true;
+    }
+    if (std::strcmp(name, "__pipeline_wait_prior") == 0) {
+        out = CpAsyncBuiltin::WaitPrior;
+        return true;
+    }
+    return false;
+}
+
+// 已是目标地址空间就直接用，否则 addrspacecast（对 shared 指针是 no-op）。
+llvm::Value* to_addr_space(llvm::Value* v, unsigned addr_space, KernelContext& kc) {
+    llvm::Type* want = llvm::PointerType::get(kc.ctx, addr_space);
+    if (v->getType() == want) {
+        return v;
+    }
+    return kc.builder.CreateAddrSpaceCast(v, want);
+}
+
+llvm::Value* emit_cp_async_memcpy(std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
+                                  KernelContext& kc) {
+    llvm::Module* module = kc.builder.GetInsertBlock()->getParent()->getParent();
+    if (!args[0]->getType()->isPointerTy() || !args[1]->getType()->isPointerTy()) {
+        fail("__pipeline_memcpy_async 的前两个实参必须是指针（dst 在 shared、src 在 global）",
+             expr->position);
+    }
+    auto* size_const = llvm::dyn_cast<llvm::ConstantInt>(args[2]);
+    if (size_const == nullptr) {
+        fail("__pipeline_memcpy_async 的长度必须是编译期常量（PTX 只支持 4 / 8 / 16）",
+             expr->position);
+    }
+    const auto bytes = static_cast<unsigned>(size_const->getZExtValue());
+    if (bytes != 4 && bytes != 8 && bytes != 16) {
+        fail("__pipeline_memcpy_async 的长度只能是 4 / 8 / 16（实际 " + std::to_string(bytes) +
+                 " 字节）",
+             expr->position);
+    }
+    const std::string name =
+        std::string("llvm.nvvm.cp.async.ca.shared.global.") + std::to_string(bytes);
+    llvm::Function* fn = get_or_declare_intrinsic(
+        module, name.c_str(), llvm::Type::getVoidTy(kc.ctx),
+        {llvm::PointerType::get(kc.ctx, 3), llvm::PointerType::get(kc.ctx, 1)});
+    return kc.builder.CreateCall(fn,
+                                 {to_addr_space(args[0], 3, kc), to_addr_space(args[1], 1, kc)});
+}
+
+// commit / wait 走内联汇编：intrinsic 版本不落指令（见本节顶部实测 2）。
+llvm::Value* emit_cp_async_commit(KernelContext& kc) {
+    llvm::FunctionType* fn_ty =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(kc.ctx), {}, /*isVarArg=*/false);
+    llvm::InlineAsm* asm_callee =
+        llvm::InlineAsm::get(fn_ty, "cp.async.commit_group;", "", /*hasSideEffects=*/true);
+    return kc.builder.CreateCall(fn_ty, asm_callee, {});
+}
+
+llvm::Value* emit_cp_async_wait(std::vector<llvm::Value*>& args, an_expr_node_ptr expr,
+                                KernelContext& kc) {
+    auto* n_const = llvm::dyn_cast<llvm::ConstantInt>(args[0]);
+    if (n_const == nullptr) {
+        fail("__pipeline_wait_prior 的实参必须是编译期常量（PTX 里它是立即数）", expr->position);
+    }
+    llvm::Type* i32 = llvm::Type::getInt32Ty(kc.ctx);
+    llvm::FunctionType* fn_ty =
+        llvm::FunctionType::get(llvm::Type::getVoidTy(kc.ctx), {i32}, /*isVarArg=*/false);
+    // "n" 约束 = 立即数操作数：cp.async.wait_group N 的 N 不能来自寄存器。
+    llvm::InlineAsm* asm_callee =
+        llvm::InlineAsm::get(fn_ty, "cp.async.wait_group $0;", "n", /*hasSideEffects=*/true);
+    return kc.builder.CreateCall(fn_ty, asm_callee,
+                                 {llvm::ConstantInt::get(i32, n_const->getZExtValue())});
+}
+
+// 实参个数校验：三条内建的 arity 不同，抽出来免得主函数 CCN 顶过门限 10
+// （项目规矩是「超标就抽函数 / 查表分派」，不设豁免清单 —— 见 docs/TODO.md C13）。
+void require_cp_async_arity(const char* name, const std::vector<llvm::Value*>& args,
+                            std::size_t expected, an_expr_node_ptr expr) {
+    if (args.size() != expected) {
+        fail(std::string(name) + " 需要 " + std::to_string(expected) + " 个实参（实际 " +
+                 std::to_string(args.size()) + " 个）",
+             expr->position);
+    }
+}
+
+llvm::Value* try_translate_cp_async_call(an_expr_node_ptr expr, KernelContext& kc) {
+    an_expr_node_ptr callee = expr->variant.operation.operands;
+    if (callee == nullptr || callee->kind != enk_routine) {
+        return nullptr;
+    }
+    a_routine_ptr r = callee->variant.routine.ptr;
+    const char* name = (r != nullptr) ? r->source_corresp.name : nullptr;
+    if (name == nullptr) {
+        return nullptr;
+    }
+    CpAsyncBuiltin which = CpAsyncBuiltin::MemcpyAsync;
+    if (!lookup_cp_async(name, which)) {
+        return nullptr;
+    }
+    std::vector<llvm::Value*> args = translate_builtin_args(callee, kc);
+    // 用 switch 而不是 if 链：既表达「三条互斥」，也把主函数 CCN 压在门限内。
+    switch (which) {
+        case CpAsyncBuiltin::MemcpyAsync:
+            require_cp_async_arity(name, args, 3, expr);
+            return emit_cp_async_memcpy(args, expr, kc);
+        case CpAsyncBuiltin::Commit:
+            require_cp_async_arity(name, args, 0, expr);
+            return emit_cp_async_commit(kc);
+        case CpAsyncBuiltin::WaitPrior:
+            require_cp_async_arity(name, args, 1, expr);
+            return emit_cp_async_wait(args, expr, kc);
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // __ldg：只读数据缓存加载（P6 R5 第二批）
 // ---------------------------------------------------------------------------
 // 语义：声明「这块数据在 kernel 内只读」，让 load 走非相干缓存（`ld.global.nc`）。
@@ -3410,10 +3549,10 @@ llvm::Value* op_dot_field(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, K
 using CallTranslator = llvm::Value* (*)(an_expr_node_ptr expr, KernelContext& kc);
 
 constexpr CallTranslator kCallTranslators[] = {
-    try_translate_atomic_call, try_translate_wmma_call,     try_translate_math_call,
-    try_translate_int_call,    try_translate_sync_red_call, try_translate_builtin_call,
-    try_translate_ldg_call,    try_translate_make_call,     try_translate_half_convert_call,
-    try_translate_warp_call,   try_translate_device_call,
+    try_translate_atomic_call,       try_translate_wmma_call,     try_translate_math_call,
+    try_translate_int_call,          try_translate_sync_red_call, try_translate_cp_async_call,
+    try_translate_builtin_call,      try_translate_ldg_call,      try_translate_make_call,
+    try_translate_half_convert_call, try_translate_warp_call,     try_translate_device_call,
 };
 
 llvm::Value* op_call(an_expr_operator_kind /*op*/, an_expr_node_ptr expr, KernelContext& kc) {
