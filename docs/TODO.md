@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **354/354**、零 SKIP（`ctest -N` 实测 = 353；`make check` 的绿
+> `make check` **360/360**、零 SKIP（`ctest -N` 实测 = 360；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -36,7 +36,8 @@
 > `__byte_perm` / `__funnelshift_l·r` 的 e2e + frontend + PTX + 形态，共 5 条）→
 > **346**（C16 收尾：`atomicInc`/`atomicDec` 的 e2e build+run 2 条 + frontend/PTX/形态/ptxas 4 条，
 > 共 6 条）→ **353**（cp.async：负向诊断 + frontend/PTX/形态/ptxas + e2e build+run，共 7 条）→
-> **354**（C36 安装面：`install_layout` 1 条；EDG/LLVM 未开时记显式 SKIP），
+> **354**（C36 安装面：`install_layout` 1 条；EDG/LLVM 未开时记显式 SKIP）→
+> **360**（64 位 / double 原子：frontend/PTX/形态/ptxas + e2e build/run，共 6 条），
 > 与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
@@ -1224,6 +1225,7 @@
       | **成员左值** `v.x = ...` / `out4[i].x = ...` / `p->f = ...` | ✅ **已完成（C18）**：统一成「成员地址」——右值 = 地址 + load，左值 = 地址直交赋值通路。向量走 GEP 第二下标，与 struct 共用一套；`p->f` 是 `eok_points_to_field` 且须在 pointee 查成员 | 无 | — |
       | ~~`__byte_perm` / `__funnelshift_l`·`_r`~~ | ✅ **已完成（2026-11-14）**：`__byte_perm` → `llvm.nvvm.prmt` → 单条 `prmt.b32`；`__funnelshift_l/_r` → **内联汇编** `shf.{l,r}.wrap.b32`（`llvm.fshl/fshr.i32` 在 LLVM 19 NVPTX **不落单指令**，实测展开成 shl/shr/or 序列 —— 材料 `build/spike_c16/probe*.ptx`）。用例 `byte_perm_funnel.cu` + 形态断言（三条指令 + 不得有 `.extern .func`）；反向验证两次：`wrap`→`clamp` 注入 → 数值红在 shift=32/33 且形态红；`prmt` 的 x/y 交换 → 数值红、形态仍绿 | 已落地 |
       | `atomicInc` / `atomicDec` | ✅ **已完成（2026-11-26）**。**原判断需订正**：LLVM 19 的 `atomicrmw` **有** `uinc_wrap`/`udec_wrap`，语义与 CUDA 一致；但 NVPTX 后端无指令选择，实测落 `atom.global.cas.b32` 重试循环。故走 `llvm.nvvm.atomic.load.inc/dec.32` → 单条 `atom.global.{inc,dec}.u32`。用例 `atomic_incdec.cu`；形态断言锁「**无 cas** + 无 `.extern .func`」；反向验证两次（intrinsic 互换 → 数值红/形态绿；退回 atomicrmw → 数值绿/形态红） | 已落地 | A.1 |
+      | **64 位 / double 原子**（`atomicAdd/Exch/CAS` 的 `ull`、`atomicMin/Max/And/Or/Xor` 的 `ll` 与 `ull`、`atomicAdd(double)`） | ✅ **已完成（2026-12-09）**。**hacc 侧零代码改动** —— 现有 `atomicrmw` 机制按「EDG 类型的符号性 + 元素位宽」分派，对 64 位天然可用；缺的只是 coolrt 的声明与验证。**探针结论（`build/spike_atomic64/`）**：`add/max/min/exch/and/or/xor/cas` 的 i64 全落**单条** `atom.global.{add.u64,max.s64·u64,min.s64·u64,exch.b64,and·or·xor.b64,cas.b64}`，`fadd double` → `atom.global.add.f64`（sm_60+），**没有 CAS 重试循环**（与 inc/dec 那次「语义能表达、形态不能」不同）。**两处口径**：① **没有 `atomicAdd(long long*)`** —— CUDA 也不提供，别按对称性补；② `ll`/`ull` 必须重载区分，判错符号是**静默错值**（`-1` 当无符号就是 `2^64-1`）。用例 `atomic64.cu`（四层：竞争 / **宽度 2^32** / **符号语义正反各一** / 旧值），形态断言同时要求 11 条指令存在且无 `.extern .func`；**反向验证**：把符号性强制成 false → 数值红（`got 0x0, want 0x8000…`）**且**形态红（`max.u64` 消失）；顺带把负向样本 `diag_atomic_type_unsupported.cu` 从 `double` 迁到 `short`（实现一个类型就会让拿它当样本的负向用例翻绿，C35 的老规矩） | 已落地 | A.1 |
 | **`cp.async`**（`__pipeline_memcpy_async` / `__pipeline_commit` / `__pipeline_wait_prior`） | ✅ **已完成（2026-11-27）**：`llvm.nvvm.cp.async.{ca,cg}.shared.global.{4,8,16}` 落**单条** `cp.async` 指令；**但 `commit_group` / `wait_group` / `wait_all` 的 intrinsic 不落指令**（退化成 `.extern .func` + `call.uni`），故这两条走**内联汇编**（全仓第 3 处，前两处 bar.red / shf）。长度只认 4/8/16 且要编译期常量，否则 fail loud。用例 `cp_async.cu`；形态断言「三条指令都在 **且** 无 `.extern .func`」；反向验证两次：宽度恒为 `.4` → **数值红、形态绿**（证明双档互补）；不发 wait → **形态红 + 数值红**。ADR 0008 里 `cp.async` 原属 Tensor Core 子集 Non-Goal，此处按「coblas 需要 double buffering」单独立项，不影响 MMA 子集口径 | 已落地 | A.4 |
       | `make_float3` 等向量构造 + `char4`/`short2`/`longlong2` 等类型 | ✅ **已完成（C23）**：`make_*` 用 insertelement/insertvalue 直接构造聚合值（**不是函数调用**）；8 个类型已补进 coolrt 头 | **S3 ✅** 已兑现（值返回可翻译） | R5 / A.4 |
       | **`const` 聚合局部变量**（`const float3 v = ...`） | ✅ **已完成（C24）**：根因是 EDG 在成员访问上多插一个 `eok_class_rvalue_adjust`（恒等变换），左右值路径各加一条透传即可 | 无 | — |

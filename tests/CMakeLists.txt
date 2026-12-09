@@ -1583,6 +1583,35 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic_incdec)
 
+            # 64 位 / double 原子（2026-12-09）。形态判据**同时**要求 11 条指令都在，
+            # 且没有 `.extern .func`（intrinsic 名/类型写错时 llc 只静默生成外部调用）。
+            # 这三条 64 位原子路径全部落单条指令（探针 build/spike_atomic64/），
+            # 所以形态断言可以逐条锁；写成「任一命中」等于没测（AGENTS ⑤）。
+            set(_a64_cil "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic64.cil")
+            set(_a64_ptx "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic64.ptx")
+            add_test(NAME golden_frontend_atomic64
+                COMMAND coolfe++ --cpfe "${HACC_DEFAULT_CPFE}"
+                        --edg-base-dir "${HACC_DEFAULT_EDG_BASE}"
+                        -o "${_a64_cil}"
+                        -I "${HACC_COOLRUNTIME_INCLUDE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/atomic64.cu")
+            add_test(NAME golden_device_il_to_ptx_atomic64
+                COMMAND coolicc --from-il -arch=sm_80 -o "${_a64_ptx}" "${_a64_cil}")
+            set_tests_properties(golden_device_il_to_ptx_atomic64 PROPERTIES
+                DEPENDS golden_frontend_atomic64)
+            # 注意 max.u64 与 max.s64 必须**同时**命中：只写 '.max' 时符号性写错也能过，
+            # 而那正是本次最容易静默出错的地方（-1 当无符号就是 2^64-1）。
+            add_test(NAME golden_device_il_to_ptx_atomic64_instr
+                COMMAND sh -c "grep -qF 'atom.global.add.u64' \"$1\" && grep -qF 'atom.global.max.u64' \"$1\" && grep -qF 'atom.global.max.s64' \"$1\" && grep -qF 'atom.global.min.u64' \"$1\" && grep -qF 'atom.global.min.s64' \"$1\" && grep -qF 'atom.global.and.b64' \"$1\" && grep -qF 'atom.global.or.b64' \"$1\" && grep -qF 'atom.global.xor.b64' \"$1\" && grep -qF 'atom.global.exch.b64' \"$1\" && grep -qF 'atom.global.cas.b64' \"$1\" && grep -qF 'atom.global.add.f64' \"$1\" && ! grep -qF '.extern .func' \"$1\""
+                          _ "${_a64_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_atomic64_instr PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic64)
+            # ptxas 兜底：ptxas 才校验 .f64 原子的 sm 版本（atom.add.f64 需 sm_60+）。
+            hacc_add_ptxas_test(golden_device_il_to_ptx_atomic64_ptxas
+                "${_a64_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic64.cubin")
+            set_tests_properties(golden_device_il_to_ptx_atomic64_ptxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic64)
+
             # cp.async（sm_80+）：全局 → shared 的异步拷贝。
             # 判据有两条：三条指令都在，且**没有 `.extern .func`** —— LLVM 的
             # commit/wait intrinsic 不落指令、会静默变成外部调用（spike 实测），
@@ -2051,6 +2080,19 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             DEPENDS e2e_hacc_atomic_incdec_run_build
             SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "atomicIncDec OK")
+
+        # 64 位 / double 原子 e2e：编译 + 运行 + 四层数值校验（竞争 / 宽度 / 符号语义 / 旧值）。
+        # 无可用 CUDA 设备时样例返回 77，测试框架按 SKIP 处理。
+        set(_e2e_a64_run_exe "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic64_run")
+        add_test(NAME e2e_hacc_atomic64_run_build
+            COMMAND hacc "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/atomic64.cu"
+                    -o "${_e2e_a64_run_exe}")
+        add_test(NAME e2e_hacc_atomic64_run
+            COMMAND "${_e2e_a64_run_exe}")
+        set_tests_properties(e2e_hacc_atomic64_run PROPERTIES
+            DEPENDS e2e_hacc_atomic64_run_build
+            SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "atomic64 OK")
 
         # B9 e2e：位运算符编译 + 运行 + 数值校验。
         # 覆盖 4 种指令 + 有符号/无符号右移的区分（同一 bit 模式，两种结果）。

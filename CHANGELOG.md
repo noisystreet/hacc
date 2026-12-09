@@ -6,6 +6,43 @@
 
 ### Added
 
+- **64 位 / double 原子**（2026-12-09，与 coolruntime 同轮）。重载集合照抄 CUDA 头：
+  `atomicAdd/Exch/CAS` 的 `unsigned long long`、`atomicMin/Max/And/Or/Xor` 的 `long long`
+  与 `unsigned long long`、`atomicAdd(double)`（sm_60+）。
+
+  **hacc 侧零代码改动** —— 现有 `atomicrmw` 机制按「EDG 类型的符号性（`ik_unsigned_long_long`）
+  + 元素位宽」分派，对 64 位天然可用。缺的只是声明与验证，这条值得记下来：**先查机制再动手**，
+  比先写实现省一轮。
+
+  **探针（`build/spike_atomic64/`，手写 `.ll` + `llc-19 -mcpu=sm_89` + `ptxas`）**：
+
+  | 操作（i64） | 落到 |
+  | --- | --- |
+  | `add` | `atom.global.add.u64` |
+  | `max`（有符号 / 无符号） | `atom.global.max.s64` / `.max.u64` |
+  | `min`（有符号 / 无符号） | `atom.global.min.s64` / `.min.u64` |
+  | `exch` / `and` / `or` / `xor` / `cmpxchg` | `atom.global.{exch,and,or,xor,cas}.b64` |
+  | `fadd double` | `atom.global.add.f64`（sm_60+） |
+
+  **全部单条，没有 CAS 重试循环** —— 与 `atomicInc/Dec` 那次「语义能表达、形态不能」不同，
+  所以形态断言可以逐条锁。
+
+  **两处口径**：① **没有 `atomicAdd(long long*)`**，CUDA 也不提供，别按对称性补；
+  ② `long long` / `unsigned long long` 必须重载区分，判错符号是**静默错值**（`-1` 当无符号
+  就是 `2^64-1`）。
+
+  **测试 6 条**（`make check` 354 → **360**）：frontend / PTX / 形态 / ptxas + e2e build/run。
+  数值分四层：竞争（128 线程 add）/ **宽度**（`add 0x1_0000_0000` 必须保留 2^32，32 位实现会变 0）/
+  **符号语义正反各一**（`atomicMax(ull)` 收下 2^63；`atomicMax(ll)` 忽略 -1）/ 旧值约定。
+  形态断言要求 11 条指令**同时**存在且无 `.extern .func`（只写 `.max` 时符号性写错也能过）。
+
+  **反向验证**：把 `is_unsigned` 强制成 `false` → 数值红（`got 0x0, want 0x8000…`）
+  **且**形态红（`max.u64` 消失，只剩 `max.s64`）。教训复现一次：第一次只跑
+  `ctest -R ..._instr`，读的是上次的 PTX、形态断言假绿 —— **改编译器后必须整组重跑**。
+
+  **顺带**：负向样本 `diag_atomic_type_unsupported.cu` 从 `double` 迁到 `short`
+  （实现一个类型就会让「拿它当样本」的负向用例翻绿，C35 的老规矩：改样本不是删用例）。
+
 - **可安装的编译器：`cmake --install` / `make install`（C36）**（2026-12-09）。
   **此前 `install(` 全仓零命中** —— 三个可执行只能在构建树里用（`<repo>/build/hacc`），
   下游 coblas 因此只能靠 `../hacc/build/hacc` 这种相对路径硬编码来定位编译器；
