@@ -9,6 +9,9 @@ CLANG_FORMAT ?= clang-format
 CLANG_TIDY ?= clang-tidy
 LIZARD ?= lizard
 
+# 安装前缀（`make install` 用）。默认与 coolruntime 的打包前缀一致。
+PREFIX ?= /usr/local/cool
+
 # lizard 阈值。**没有豁免清单**：超标就改代码（2026-10-31 删除 whitelizard.txt，
 # C13 的 10 条存量已全部重构清零；再需要「手写豁免」时先问是不是查表/抽函数就能消）。
 CCN_THRESHOLD ?= 10
@@ -18,7 +21,7 @@ LIZARD_PATHS := src include tests
 SRC_DIRS := src tests samples include
 FMT_FILES := $(shell find $(SRC_DIRS) -type f \( -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) 2>/dev/null)
 
-.PHONY: all configure build test fmt fmt-check lint ccn check check-strict clean
+.PHONY: all configure build test fmt fmt-check lint ccn check check-strict install clean
 
 all: build
 
@@ -95,3 +98,14 @@ check-strict: fmt-check ccn build
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# 安装到 $(PREFIX)（默认 /usr/local/cool，与 coolruntime 一致）：
+#   $(PREFIX)/bin/{hacc,coolfe++,coolicc}、include/coolcc/、lib64/cmake/hacc/
+# 装好的驱动按「自身 exe 位置」找 include 与 coolrt 根，因此 coolrt 装到同一前缀时
+# 不需要任何环境变量。「装出来真能用」这条由 ctest 的 `install_layout` 兜住。
+install: build
+	$(CMAKE) --install $(BUILD_DIR) --prefix $(PREFIX)
+	@echo ""
+	@echo "已安装到 $(PREFIX)。验证："
+	@echo "  $(PREFIX)/bin/hacc --version"
+	@echo "外部项目用：-DCMAKE_PREFIX_PATH=$(PREFIX)（或把 $(PREFIX)/bin 加进 PATH）"

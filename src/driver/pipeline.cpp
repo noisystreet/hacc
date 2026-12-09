@@ -120,7 +120,27 @@ bool write_file(const std::string& path, const std::string& content) {
     return static_cast<bool>(out);
 }
 
-// 推导 COOLRuntime 根目录：显式 > $HACC_COOLRT_DIR > 构建期默认 > self_path 同级 ../coolruntime。
+// <root>/include/cool/cool_runtime.h 是否存在 —— 用于判别一个候选根目录是否可用。
+bool has_coolrt_headers(const std::string& root) {
+    if (root.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(root + "/include/cool/cool_runtime.h", ec);
+}
+
+// 推导 COOLRuntime 根目录：显式 > $HACC_COOLRT_DIR > 构建期默认（**仅当真实存在**）
+//   > 安装布局（<prefix>/include/cool/cool_runtime.h）> self_path 同级 ../coolruntime。
+//
+// 「构建期默认必须查存在」是安装面带来的一条硬要求：`cmake --install` 装出去的 hacc
+// 里嵌的是**构建机**的源码路径，换台机器就不存在。原实现无条件返回它，于是安装版会在
+// 主机编译阶段报一个与真实原因（找不到 coolrt 头）无关的错误。改成「存在才用」，
+// 再补一级「安装布局」，使 <prefix>/bin/hacc + <prefix>/include/cool/*.h 的同前缀安装
+// （与 nvcc/CUDA 一致）不需要任何环境变量即可工作。
+//
+// 注意 `<prefix>/bin/hacc` 的 `dir_of(self)/../include` 恰好等于 `<prefix>/include`，
+// 与 pipeline 里给主机代码拼的 `-I`（coolcc/hacc_runtime.h）共用同一个根 —— 两条路径
+// 因此落在同一棵树下，不需要分别配置。
 std::string resolve_coolrt_root(const PipelineOptions& opts) {
     if (!opts.coolrt_include.empty()) {
         // 显式给了 include 目录，取其父目录作为根（<root>/include）。
@@ -136,11 +156,16 @@ std::string resolve_coolrt_root(const PipelineOptions& opts) {
         return env;
     }
 #ifdef HACC_DEFAULT_COOLRT_DIR
-    // 构建期注入（CMake 的 HACC_COOLRUNTIME_DIR）。
-    if (std::string(HACC_DEFAULT_COOLRT_DIR).size() > 0) {
+    // 构建期注入（CMake 的 HACC_COOLRUNTIME_DIR）。安装版可能指向构建机路径，故查存在。
+    if (has_coolrt_headers(HACC_DEFAULT_COOLRT_DIR)) {
         return HACC_DEFAULT_COOLRT_DIR;
     }
 #endif
+    // 安装布局：<prefix>/bin/hacc → <prefix>/include/cool/cool_runtime.h。
+    const std::string prefix = dir_of(opts.self_path) + "..";
+    if (has_coolrt_headers(prefix)) {
+        return prefix;
+    }
     // 回退：self_path 同级的 ../coolruntime（hacc 与 coolruntime 通常并列）。
     return dir_of(opts.self_path) + "../coolruntime";
 }

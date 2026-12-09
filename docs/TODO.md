@@ -21,7 +21,7 @@
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **353/353**、零 SKIP（`ctest -N` 实测 = 353；`make check` 的绿
+> `make check` **354/354**、零 SKIP（`ctest -N` 实测 = 353；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -35,7 +35,8 @@
 > 对齐诊断：位置 + 文案 + 正向防误报 + entry 形态，共 4 条）→ **340**（C16 补遗：
 > `__byte_perm` / `__funnelshift_l·r` 的 e2e + frontend + PTX + 形态，共 5 条）→
 > **346**（C16 收尾：`atomicInc`/`atomicDec` 的 e2e build+run 2 条 + frontend/PTX/形态/ptxas 4 条，
-> 共 6 条）→ **353**（cp.async：负向诊断 + frontend/PTX/形态/ptxas + e2e build+run，共 7 条），
+> 共 6 条）→ **353**（cp.async：负向诊断 + frontend/PTX/形态/ptxas + e2e build+run，共 7 条）→
+> **354**（C36 安装面：`install_layout` 1 条；EDG/LLVM 未开时记显式 SKIP），
 > 与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 
@@ -1339,6 +1340,52 @@ llc 退出码 0**，但 PTX 里是**未定义外部调用**。只有 ptxas 才�
    llc 只会静默生成外部调用。
 
 ---
+
+## C'. 交付面（安装 / 分发）
+
+- [x] **C36 可安装的编译器（`cmake --install` / `make install`）—— ✅ 已完成（2026-12-09）**
+      **问题不是「没写文档」，是这些规则真的不存在**：改之前 `grep -n '^\s*install(' ` 在 hacc
+      **零命中**（全工作区只有 coolruntime 有），于是三个可执行只能在构建树里用
+      `<repo>/build/hacc`，下游 coblas 只能靠 `../hacc/build/hacc` 这种相对路径硬编码定位编译器
+      —— 除了「三仓原地摆好、各自 `make build`」，任何其它使用方式都不成立。
+
+      **做了什么**：
+      - `install(TARGETS hacc coolfe++ coolicc …)` + `include/`（`coolcc/` 随编译器分发）
+        + `lib64/cmake/hacc/{haccConfig,haccConfigVersion}.cmake`（`find_package(hacc CONFIG)`
+        → `hacc::hacc` / `hacc::coolfe++` / `hacc::coolicc` 导入目标）；前缀默认
+        `/usr/local/cool`、libdir 固定 `lib64`（与 coolruntime 一致）。
+      - **两处路径解析必须一起改，否则「装出来」只是文件被拷走**：
+        ① `pipeline.cpp` 的 `resolve_coolrt_root` 里构建期注入的源码路径改成**存在才用**，
+        并补一级安装布局（`<prefix>/bin/..`）；② `frontend/main.cpp` 新增
+        `resolve_include_dir`，`coolcc/*.h` 的 `-I` 优先取**自身 exe 同级 `../include`**
+        （构建树与安装前缀指向同一棵 `include/`），构建期注入值仅作回退。
+        两条都对齐既有口径「按 exe 相对位置推导」，而不是各自烧一个绝对路径。
+      - `Makefile` 加 `install` 目标（`PREFIX ?= /usr/local/cool`）。
+
+      **测试 1 条**（353 → **354**）：`install_layout`（`tests/scripts/check_install_layout.sh`）
+      装到构建目录里的临时前缀，**三档断言**：布局六件 + 包配置真能被 `find_package` 用起来
+      + 编译器真能用（不带 `-I`、不设 `HACC_COOLRT_DIR`、从别的工作目录把 `vector_add.cu` 编成 PTX，
+      断言 `.target`/`.entry`）。**反向验证**：摘掉 `install(DIRECTORY include/ …)` → 红
+      （`缺少 include/coolcc/hacc_runtime.h`）；把 `haccConfig.cmake.in` 的 bindir 注入成 `binx`
+      → 红（`find_package(hacc) 没有导出 hacc::hacc`）；两次恢复后均绿。
+
+      **本轮踩到的两个坑（都记下来，同类下次直接查）**：
+      1. **`@PACKAGE_INIT@` 只能由 `configure_package_config_file` 展开**。用 `configure_file(@ONLY)`
+         会把它替换成空串 → `${PACKAGE_PREFIX_DIR}` 为空 → 路径算成 `/bin`，文件齐全但下游
+         `find_package` 拿到一批不存在的路径，而且**只报一条 WARNING**（静默坏掉）。
+      2. **CMake 在 Debian 类系统上不搜 `lib64`**（`FIND_LIBRARY_USE_LIB64_PATHS=OFF`），
+         而 coolrt / hacc 都装到 `lib64`（对齐 CUDA）。后果：`-DCMAKE_PREFIX_PATH=<prefix>` 指对了，
+         `find_library` / `find_package` 仍 NOTFOUND，**静默退到同工作区**。下游必须显式展开
+         `<prefix>/lib64`（coblas 的 CMakeLists 已按此处理并写清原因）。
+
+      **已知边界（写在这里，别当成待办）**：
+      - 安装版**仍依赖 EDG（`cpfe`）与 `ptxas`** —— 它们是构建期依赖，跨机使用要
+        `$HACC_CPFE` / `$HACC_EDG_BASE`。`install_layout` 在本机跑通**不证明**「目标机没有 EDG 也能用」。
+      - 该测试对本机是「布局 + exe 相对解析」的回归锁；**它抓不到**「构建期默认路径恰好还存在」
+        这类偏差（本机上源码树一直在）。真正的判据是换机器，或显式把
+        `-DHACC_COOLRUNTIME_DIR=` 指到不存在的位置再装。
+      - **`README.md` 的「构建与使用」还没写 `make install`**（该文件需人工批准，见 AGENTS
+        「Hard Constraints」）。需人工把这一节补上，否则使用者仍只会看到构建树用法。
 
 ## D. 已知缺陷（待排期修复）
 

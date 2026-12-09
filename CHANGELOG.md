@@ -6,6 +6,35 @@
 
 ### Added
 
+- **可安装的编译器：`cmake --install` / `make install`（C36）**（2026-12-09）。
+  **此前 `install(` 全仓零命中** —— 三个可执行只能在构建树里用（`<repo>/build/hacc`），
+  下游 coblas 因此只能靠 `../hacc/build/hacc` 这种相对路径硬编码来定位编译器；
+  除了「三仓原地摆好、各自 `make build`」，任何其它使用方式都不成立。
+
+  安装布局（对齐 coolruntime 的 `/usr/local/cool/{bin,include,lib64}`）：
+  `bin/{hacc,coolfe++,coolicc}`、`include/coolcc/`（随编译器分发的运行时头）、
+  `lib64/cmake/hacc/haccConfig.cmake`（`find_package(hacc CONFIG)` → `hacc::hacc` 等导入目标）。
+
+  **配套的两处路径解析修正**（否则「装出来的编译器」只是文件被拷走、实际仍指着构建树）：
+
+  - `pipeline.cpp` 的 `resolve_coolrt_root`：构建期注入的源码路径改成**存在才用**，
+    并补一级「安装布局」（`<prefix>/bin/..`）。原实现在装出去的二进制里无条件返回构建机
+    源码路径，换台机器就变成「主机编译阶段报一个与真实原因无关的错误」。
+  - `frontend/main.cpp` 的 `resolve_include_dir`：`coolcc/hacc_device_decls.h` 的 `-I`
+    优先取**自身 exe 同级 `../include`**（构建树 `<repo>/build/coolfe++` 与安装前缀
+    `<prefix>/bin/coolfe++` 都指向同一棵 `include/`），构建期注入值仅作回退。
+    这与 driver 给主机代码拼 `-I` 的既有规则（`dir_of(self)/../include`）口径一致。
+
+  **测试 1 条**（`make check` 353 → **354**）：`install_layout` —— 装到构建目录里的临时前缀后
+  **两档都断**：① 布局六件（三个可执行 / `include/coolcc/hacc_runtime.h` / 两个 cmake 文件）；
+  ② 真能用（不带任何 `-I`、不设 `HACC_COOLRT_DIR`、从别的工作目录把 `vector_add.cu` 编成 PTX，
+  断言 `.target` 与 `.entry`）。**反向验证**：摘掉 `install(DIRECTORY include/ …)` → 红
+  （`缺少 include/coolcc/hacc_runtime.h`），恢复 → 绿。
+
+  **已知边界（不是缺陷，是 EDG 作为构建期依赖的现实）**：安装版仍依赖 EDG（`cpfe`）与 `ptxas`，
+  跨机使用时需 `$HACC_CPFE` / `$HACC_EDG_BASE`（或装好 EDG 树）。`install_layout` 在本机跑通
+  只证明「布局 + exe 相对解析」成立，**不证明**「目标机没有 EDG 也能用」。
+
 - **`cp.async`（sm_80+）：全局 → shared 的异步拷贝**（2026-11-27，为 coblas 的 double buffering 立项）。
 
   三条内建 `__pipeline_memcpy_async` / `__pipeline_commit` / `__pipeline_wait_prior`

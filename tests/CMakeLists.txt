@@ -2293,3 +2293,20 @@ if(HACC_WITH_LLVM)
     set_tests_properties(golden_device_empty_kernel PROPERTIES
         PASS_REGULAR_EXPRESSION "\\.visible \\.entry empty_kernel")
 endif()
+
+# ---- 安装布局（TODO C36：hacc 终于能 `cmake --install`）----
+#
+# 只查「文件存在」会漏掉「装出来跑不起来」，所以两档都断：布局 + 真编一个 .cu。
+# 前置是 EDG + LLVM（否则 hacc 本身编不了 .cu）与 coolrt 头（模拟同前缀安装）。
+if(HACC_WITH_EDG AND HACC_WITH_LLVM AND HACC_COOLRUNTIME_INCLUDE)
+    add_test(NAME install_layout
+        COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_install_layout.sh"
+                "${CMAKE_BINARY_DIR}"
+                "${HACC_COOLRUNTIME_INCLUDE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/golden/e2e/vector_add.cu")
+    set_tests_properties(install_layout PROPERTIES TIMEOUT 180)
+else()
+    add_test(NAME install_layout
+        COMMAND sh -c "echo 'SKIP: 需要 HACC_WITH_EDG + HACC_WITH_LLVM 与 coolrt 头，跳过安装布局测试'; exit 77")
+endif()
+set_tests_properties(install_layout PROPERTIES SKIP_RETURN_CODE 77)

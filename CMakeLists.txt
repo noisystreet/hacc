@@ -169,3 +169,47 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+# ---------------------------------------------------------------------------
+# Install（`cmake --install build` / `make install`）
+#
+# 为什么需要：三个可执行此前只在**构建树**里可用（`<repo>/build/hacc`），下游 coblas
+# 只能靠同级目录的相对路径硬编码来定位编译器 —— 除了「三仓原地摆好、各自 make build」
+# 这一条路径，任何其它使用方式（按前缀安装、给外部项目用）都不成立。
+#
+# 布局对齐 coolruntime（`/usr/local/cool/{bin,include,lib64}`）：
+#   <prefix>/bin/{hacc,coolfe++,coolicc}     编译器+前端+设备后端
+#   <prefix>/include/coolcc/                 随编译器分发的运行时头（生成的 host 代码 include 它）
+#   <prefix>/lib64/cmake/hacc/haccConfig.cmake
+#
+# 关键约束（与 src/driver/pipeline.cpp 的 resolve_coolrt_root 配套）：
+# 驱动按「自身 exe 位置」推导 include 与 coolrt 根（`dir_of(self)/../include`），
+# 装出来的 `<prefix>/bin/hacc` 因此自动指向 `<prefix>/include`。coolrt 装到同一前缀时
+# `<prefix>/include/cool/*.h` 与 `<prefix>/include/coolcc/*.h` 同树，无需任何环境变量。
+# 换台机器时构建机路径不存在，pipeline 的「查存在」会跳过它 —— 这条是安装面的硬要求。
+# ---------------------------------------------------------------------------
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+    set(CMAKE_INSTALL_PREFIX "/usr/local/cool" CACHE PATH "Install prefix" FORCE)
+endif()
+include(GNUInstallDirs)
+# 与 coolrt 一致固定 lib64（不跟随 lib/<multiarch>）。
+set(CMAKE_INSTALL_LIBDIR "lib64")
+
+install(TARGETS hacc coolfe++ coolicc RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# 包配置只导出**可执行文件**与头目录：hacc 是编译器、不是可链接的库，下游（coblas）
+# 只在构建期用它把 .cu 编成 PTX。刻意不用 install(EXPORT)：那会把 PRIVATE 链接的
+# hacc_support 也拖进导出集，而它对使用方没有意义。
+include(CMakePackageConfigHelpers)
+# 必须用 configure_package_config_file 而不是 configure_file：模板里的 @PACKAGE_INIT@
+# **只有它会展开**（configure_file 会把它替换成空串，于是 ${PACKAGE_PREFIX_DIR} 为空，
+# 配置算出 `/bin` —— 下游 find_package 拿到一堆不存在的路径，且只报一条 WARNING）。
+configure_package_config_file(cmake/haccConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/haccConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/hacc)
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/haccConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/haccConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/haccConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/hacc COMPONENT devel)

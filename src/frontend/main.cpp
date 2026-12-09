@@ -10,6 +10,7 @@
 //   `__global__` 函数体，见 docs/m2-host-path-plan.md §3.1/§8.2）。
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -274,10 +275,34 @@ int emit_host_source(const Options& o) {
     return 0;
 }
 
+// coolfe++ 自己的 include 目录（含 coolcc/hacc_device_decls.h，device 源会 include 它）。
+//
+// 顺序：**自身 exe 同级 ../include**（构建树 `<repo>/build/coolfe++` 与安装前缀
+// `<prefix>/bin/coolfe++` 都成立）> 构建期注入的源码路径。
+//
+// 为什么不能只用构建期注入：`cmake --install` 装出去的 coolfe++ 里烧的是**构建机**的
+// 源码路径，换台机器就不存在 —— 那时 cpfe 报一堆「找不到 coolcc/hacc_device_decls.h」，
+// 与真实原因（编译器装不全）无关。exe 相对这一级让「装到哪都能用」成立，
+// 与 driver 给主机代码拼 `-I` 的规则（pipeline.cpp）保持同一口径。
+std::string resolve_include_dir(const std::string& self_path) {
+    const auto has_decls = [](const std::string& dir) {
+        std::error_code ec;
+        return !dir.empty() && std::filesystem::exists(dir + "/coolcc/hacc_device_decls.h", ec);
+    };
+    const size_t slash = self_path.find_last_of('/');
+    const std::string self_dir =
+        (slash == std::string::npos) ? std::string() : self_path.substr(0, slash + 1);
+    const std::string sibling = self_dir + "../include";
+    if (has_decls(sibling)) {
+        return sibling;
+    }
+    return std::string(HACC_INCLUDE_DIR);
+}
+
 // cpfe 阶段：吃 **device 改写源**（`<<<>>>` → haccLaunch，保留内核体 + 注入声明），
 // 因为 cpfe 无法解析原始 `<<<>>>`。device 源写到 IL 输出旁的临时文件，用完删除。
 // 返回 0 表示成功；非 0 为 main 应直接返回的退出码。
-int invoke_frontend(Options& o) {
+int invoke_frontend(Options& o, const std::string& self_path) {
     const std::string device_src = o.il_output + ".hacc_device.cu";
     {
         std::string err;
@@ -292,7 +317,10 @@ int invoke_frontend(Options& o) {
     o.edg.il_text_path = o.want_text ? o.il_text : std::string();
     // device 源 #include <coolcc/hacc_device_decls.h>，需把 hacc include 目录透传给 cpfe。
     // -I 必须在输入文件之前（cpfe 只识别输入前的选项，见 edg_invoke.cpp）。
-    o.edg.extra_args.insert(o.edg.extra_args.begin(), {"-I", HACC_INCLUDE_DIR});
+    const std::string include_dir = resolve_include_dir(self_path);
+    if (!include_dir.empty()) {
+        o.edg.extra_args.insert(o.edg.extra_args.begin(), {"-I", include_dir});
+    }
 
     hacc::frontend::EdgInvokeResult r = hacc::frontend::invoke_cpfe(o.edg);
     std::remove(device_src.c_str());
@@ -342,7 +370,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (invoke_frontend(o) != 0) {
+    if (invoke_frontend(o, argv[0]) != 0) {
         return 1;
     }
 

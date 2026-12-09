@@ -1,0 +1,37 @@
+# hacc 的 CMake 包配置（由 `cmake --install` 生成；不要手改构建树里的副本）。
+#
+# 用法：
+#   find_package(hacc CONFIG REQUIRED)
+#   get_target_property(HACC_EXE hacc::hacc IMPORTED_LOCATION)   # 编译器驱动（对标 nvcc）
+#
+# 只导出**可执行文件**与头目录：hacc 是编译器、不是可链接的库，下游（如 coblas）
+# 只在构建期调用它把 `.cu` 编成 PTX，运行期不依赖。
+@PACKAGE_INIT@
+
+set(HACC_VERSION "@PROJECT_VERSION@")
+set(HACC_INCLUDE_DIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@")
+set(HACC_BINDIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@")
+
+# 三个工具分别导入：`hacc`（驱动）/ `coolfe++`（前端）/ `coolicc`（设备后端）。
+# 缺任何一个都算包不完整 —— 驱动会按「自身 exe 同目录」去找另外两个，
+# 少一个就是在用户机器上留一颗隐形炸弹。
+set(_hacc_missing "")
+foreach(_hacc_tool hacc coolfe++ coolicc)
+    if(EXISTS "${HACC_BINDIR}/${_hacc_tool}")
+        if(NOT TARGET hacc::${_hacc_tool})
+            add_executable(hacc::${_hacc_tool} IMPORTED)
+            set_target_properties(hacc::${_hacc_tool} PROPERTIES
+                IMPORTED_LOCATION "${HACC_BINDIR}/${_hacc_tool}")
+        endif()
+    else()
+        list(APPEND _hacc_missing "${_hacc_tool}")
+    endif()
+endforeach()
+if(_hacc_missing)
+    message(WARNING "hacc: 安装前缀里缺少 ${_hacc_missing}（${HACC_BINDIR}）；编译器不完整。")
+endif()
+
+include(FindPackageHandleStandardArgs)
+find_package_handle_standard_args(hacc
+    REQUIRED_VARS HACC_INCLUDE_DIR
+    VERSION_VAR HACC_VERSION)
