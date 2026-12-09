@@ -122,6 +122,35 @@ build/hacc a.cu b.cu -o prog
 
 > `HACC_WITH_LLVM=OFF` 时 `coolicc` 仍可构建，但 `--emit=ptx` 走占位实现并明确报错。
 
+### 安装（供其它项目使用）
+
+```sh
+make install                      # 默认前缀 /usr/local/cool（与 coolruntime 一致）
+make install PREFIX=/opt/cool     # 换前缀
+
+# 装出来的布局：
+#   <prefix>/bin/{hacc,coolfe++,coolicc}   编译器本体（驱动 + 前端 + 设备后端）
+#   <prefix>/include/coolcc/               随编译器分发的运行时头（生成的 host 代码 include 它）
+#   <prefix>/lib64/cmake/hacc/             find_package(hacc CONFIG) → hacc::hacc
+```
+
+外部 CMake 项目：
+
+```cmake
+find_package(hacc CONFIG REQUIRED)   # 配 -DCMAKE_PREFIX_PATH=<prefix>
+get_target_property(HACC_EXE hacc::hacc IMPORTED_LOCATION)   # 当 nvcc 用
+```
+
+驱动按「自身 exe 位置」推导 include 与 coolrt 根，所以 **coolrt 装到同一前缀**时
+`<prefix>/bin/hacc` 不需要任何环境变量即可编译 `.cu`。
+
+两点边界（都会在构建日志里显形，不会静默）：
+
+- **EDG 前端（`cpfe`）与 `ptxas` 是构建期依赖**，装出来的 hacc 仍要用到它们；
+  换机器时用 `$HACC_CPFE` / `$HACC_EDG_BASE` 指向本机的 EDG。
+- 前缀含 `lib64` 时下游要显式展开（Debian 类系统上 CMake 默认**不搜 `lib64`**），
+  否则 `find_package` 会找不到而报「未安装」。装到同一前缀的 coblas 已按此处理。
+
 ## 质量门（仅本地，不设 CI）
 
 本项目**不做 CI**，质量门统一由本地入口承担：GPU 前置（`nvidia_uvm`）不适合托管 runner，
