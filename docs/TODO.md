@@ -3,6 +3,8 @@
 > 范围：**一期 = M0–M5**——设备产物**止于 PTX**，主机桩 / 惰性注册 / `<<<>>>` 端到端跑通
 > （见 [compiler-implementation-plan.md](compiler-implementation-plan.md) §2「分期」、§10 里程碑）。
 > `--emit=cubin` + `ptxas` 属**后续阶段**，不在本清单。
+> **ctxas 接线（M1）已完成**（2026-12-12）：`tests/CMakeLists.txt` 的 `hacc_add_ctxas_test()`
+> 给 4 条 PTX 兜底各配一份语义校验 + 1 条负向注入；`make check` 360 → 365。细节见 `CHANGELOG.md`。
 >
 > 用途：记录一期**尚未拍板**的决策点，逐条闭环后转写进方案 / ADR。已拍板项见方案 §13。
 > 勾选 `- [x]` 时，请在对应条目注明落地的方案章节或 ADR。

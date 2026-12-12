@@ -6,6 +6,21 @@
 
 ### Added
 
+- **ctxas 接线（M1，2026-12-12）**：`tests/CMakeLists.txt` 新增 `hacc_add_ctxas_test()`，与
+  `hacc_add_ptxas_test()` 并列；四条 PTX 兜底各配一份 ctxas 语义校验
+  （`atomic_incdec` / `atomic64` / `cp_async` / `wmma`），另加一条负向
+  `golden_device_ptx_ctxas_negative`。
+  **为什么要接**：ptxas 只在装了 CUDA toolkit 的机器上可用（找不到时那 4 条只是 SKIP），
+  而 ctxas 只吃文本 PTX、不链 LLVM/EDG，**没装 toolkit 也能拦 PTX 语义缺陷**
+  （ctxas plan §3 G1）。两者是并存关系：ptxas 保留为交叉验证，ctxas 是常驻那条腿。
+  **硬指标（M1 的唯一判据）**：把真实产物里的助记符写坏，ctxas 必须变红 ——
+  由 `check_ctxas_negative.sh` 注入 `ld.param` → `lld.param`，断言必须报「未知指令 lld」。
+  反向验证：把注入改成不改文件 → 该测试立刻红（「这道关口是空转的」），恢复后绿。
+  **三态已实测**：找到 ctxas → 5 条真跑（`check` 输出 `OK（426 个 token）`）；
+  用 `-DHACC_CTXAS_EXECUTABLE:STRING=` 清掉 → 5 条记 **SKIP（rc=77）而不是 FAIL**
+  （无 ctxas 的机器照样能跑质量门，`check-strict` 才会判失败）。
+  `make check` 360 → **365**。
+
 - **64 位 / double 原子**（2026-12-09，与 coolruntime 同轮）。重载集合照抄 CUDA 头：
   `atomicAdd/Exch/CAS` 的 `unsigned long long`、`atomicMin/Max/And/Or/Xor` 的 `long long`
   与 `unsigned long long`、`atomicAdd(double)`（sm_60+）。

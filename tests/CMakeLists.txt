@@ -41,6 +41,45 @@ function(hacc_add_ptxas_test test_name ptx_in ptx_out)
     set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
 endfunction()
 
+# ---- ctxas：PTX 语义校验（M1 接线）----
+#
+# ctxas 是工作区第四仓（`../ctxas`），**只吃文本 PTX**，不链 EDG/LLVM/coolrt，
+# 因此它能在「没装 CUDA toolkit」的机器上替代 ptxas 兜底里**语义那一半**：
+# 未知指令名（R3）、架构门槛（R5）、`.extern .func` 未定义（R1）。
+# 这与 plan §3 G1 是同一条：不装 toolkit 也要能拦 PTX 语义缺陷。
+#
+# 与 ptxas 的关系是**并存**，不是取代：ptxas 是唯一能做机器码级校验的外部参照，
+# 找到就跑（交叉验证），找不到只记 SKIP；ctxas 才是常驻那条腿。
+#
+# 查找顺序：显式 -DHACC_CTXAS_EXECUTABLE= → 同工作区的 ../ctxas/build（开发期）→
+# 已安装的 /usr/local/cool/bin（hacc 的默认安装前缀）。
+find_program(HACC_CTXAS_EXECUTABLE ctxas
+    HINTS "${CMAKE_SOURCE_DIR}/../ctxas/build"
+          /usr/local/cool/bin)
+
+if(NOT HACC_CTXAS_EXECUTABLE)
+    message(WARNING
+        "未找到 ctxas（工作区第四仓的 PTX 校验器）：ctxas 语义校验会登记为 SKIP。\n"
+        "  后果：未知指令名 / 架构门槛 / 未定义外部调用这几类缺陷少一道关口。\n"
+        "  补法：cd ../ctxas && make build；或 -DHACC_CTXAS_EXECUTABLE=/path/to/ctxas")
+else()
+    message(STATUS "hacc: ctxas = ${HACC_CTXAS_EXECUTABLE}")
+endif()
+
+# 正向：hacc 的真实产物必须 check 通过（诊断 0 条）。
+# 找不到 ctxas 时注册显式 SKIP（返回 77）而不是「不注册」—— 与 ptxas 同一教训：
+# 不注册会让测试总数悄悄变少，`check-strict` 抓不到「凭空消失」。
+function(hacc_add_ctxas_test test_name ptx_in)
+    if(HACC_CTXAS_EXECUTABLE)
+        add_test(NAME ${test_name}
+            COMMAND "${HACC_CTXAS_EXECUTABLE}" check "${ptx_in}")
+    else()
+        add_test(NAME ${test_name}
+            COMMAND sh -c "echo 'SKIP: 未找到 ctxas（../ctxas 未构建），跳过 PTX 语义校验'; echo '  补法：cd ../ctxas && make build'; exit 77")
+    endif()
+    set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+
 add_executable(test_version unit/test_version.cpp)
 target_link_libraries(test_version PRIVATE hacc_support)
 add_test(NAME unit_version COMMAND test_version)
@@ -1582,6 +1621,10 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 "${_ai_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic_incdec.cubin")
             set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic_incdec)
+            # ctxas 语义校验（不装 toolkit 也跑得动的那条腿，见文件顶部）。
+            hacc_add_ctxas_test(golden_device_il_to_ptx_atomic_incdec_ctxas "${_ai_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_atomic_incdec_ctxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic_incdec)
 
             # 64 位 / double 原子（2026-12-09）。形态判据**同时**要求 11 条指令都在，
             # 且没有 `.extern .func`（intrinsic 名/类型写错时 llc 只静默生成外部调用）。
@@ -1611,6 +1654,10 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 "${_a64_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_atomic64.cubin")
             set_tests_properties(golden_device_il_to_ptx_atomic64_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_atomic64)
+            # ctxas：R5 的 `atom.global.add.f64 ≥ sm_60` 正由它对位（产物是 sm_80）。
+            hacc_add_ctxas_test(golden_device_il_to_ptx_atomic64_ctxas "${_a64_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_atomic64_ctxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_atomic64)
 
             # cp.async（sm_80+）：全局 → shared 的异步拷贝。
             # 判据有两条：三条指令都在，且**没有 `.extern .func`** —— LLVM 的
@@ -1638,6 +1685,19 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
                 "${_cp_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_cp_async.cubin")
             set_tests_properties(golden_device_il_to_ptx_cp_async_ptxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_cp_async)
+            # ctxas：R5 的 `cp.async ≥ sm_80` 正由它对位；再加一条负向 ——
+            # 把产物里的助记符写坏，ctxas **必须变红**（这是 M1 的硬指标：
+            # 正向「check 通过」只证明不误报，证明不了能抓错）。
+            hacc_add_ctxas_test(golden_device_il_to_ptx_cp_async_ctxas "${_cp_ptx}")
+            set_tests_properties(golden_device_il_to_ptx_cp_async_ctxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_cp_async)
+            add_test(NAME golden_device_ptx_ctxas_negative
+                COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ctxas_negative.sh"
+                        "${HACC_CTXAS_EXECUTABLE}" "${_cp_ptx}"
+                        "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(golden_device_ptx_ctxas_negative PROPERTIES
+                DEPENDS golden_device_il_to_ptx_cp_async
+                SKIP_RETURN_CODE 77)
         endif()
 
         # B9 golden：位运算符（& | ^ << >> ~）→ LLVM and/or/xor/shl/ashr/lshr → PTX。
@@ -1710,6 +1770,10 @@ if(HACC_WITH_EDG AND EXISTS "${HACC_DEFAULT_CPFE}")
             hacc_add_ptxas_test(golden_device_ptx_wmma_ptxas
                 "${_wm_ptx}" "${CMAKE_CURRENT_BINARY_DIR}/e2e_wmma.cubin")
             set_tests_properties(golden_device_ptx_wmma_ptxas PROPERTIES
+                DEPENDS golden_device_il_to_ptx_wmma)
+            # ctxas：R5 的 `wmma ≥ sm_70` 由它对位（产物是 sm_80）。
+            hacc_add_ctxas_test(golden_device_ptx_wmma_ctxas "${_wm_ptx}")
+            set_tests_properties(golden_device_ptx_wmma_ctxas PROPERTIES
                 DEPENDS golden_device_il_to_ptx_wmma)
 
             # C12 / MMA e2e（A4）：单 warp 的 D = A×B + C 与 CPU 参考比对。
