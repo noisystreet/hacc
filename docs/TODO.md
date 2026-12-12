@@ -17,13 +17,15 @@
 > - **实施项 M5.1–M5.4 = C7–C10**（循环 / `break`-`continue` / `switch` / 自定义 `__device__` 函数），
 >   它们补的是 **ADR 0004 §S0「控制流」** 的缺口，**不是**里程碑 M5 的完成信号。
 >
-> 当前真实进度（2026-11-14 复核）：**M0–M4 完成**；C7–C10（M5.1–M5.4）、B9/B9-2 与 C11 前半完成；
+> 当前真实进度（2026-12-12 复核）：**M0–M4 完成**；C7–C10（M5.1–M5.4）、B9/B9-2 与 C11 前半完成；
 > **C12（MMA / Tensor Core）A0–A5 全部完成，ADR 0008 已批准**——编译路径通（PTX 5 条 `wmma.*` + ptxas 汇编）、
 > 真机数值验证通过（`D = A×B + C` 与 CPU 参考逐元素一致、`worst abs diff = 0`，
 > 并做了「把 A/B 传反必须变红」的反向验证）、三条红线已登记 KI-3；
 > **S2 进阶子集：T1（模板 `__device__` 函数）、T3（16 个 f32 数学内建）、T4（`__launch_bounds__`）已完成**，
 > T2（模板 kernel）未开工，见 [s2-plan.md](s2-plan.md)；
-> `make check` **360/360**、零 SKIP（`ctest -N` 实测 = 360；`make check` 的绿
+> **C16 表只剩已否决的 `printf`；C36（安装面）已落地；ctxas 接线（M1）已完成** ——
+> 最后一项让「没装 CUDA toolkit」的机器也能拦住 PTX 语义缺陷（那几条 ptxas 兜底此时只是 SKIP）；
+> `make check` **365/365**、零 SKIP（`ctest -N` 实测 = 365；`make check` 的绿
 > 不算证据，**有 uvm 时 `make check-strict` 退出码 0 才是「零 SKIP」的判据**）；
 > **里程碑 M5 的阻塞项已清空**（C4 已落地；C5 决策为不设 CI、只用本地质量门）。
 >
@@ -39,7 +41,8 @@
 > **346**（C16 收尾：`atomicInc`/`atomicDec` 的 e2e build+run 2 条 + frontend/PTX/形态/ptxas 4 条，
 > 共 6 条）→ **353**（cp.async：负向诊断 + frontend/PTX/形态/ptxas + e2e build+run，共 7 条）→
 > **354**（C36 安装面：`install_layout` 1 条；EDG/LLVM 未开时记显式 SKIP）→
-> **360**（64 位 / double 原子：frontend/PTX/形态/ptxas + e2e build/run，共 6 条），
+> **360**（64 位 / double 原子：frontend/PTX/形态/ptxas + e2e build/run，共 6 条）→
+> **365**（ctxas 接线 M1：4 条产物各 1 条语义校验 + 1 条负向注入，共 5 条），
 > 与 `ctest -N` 实测一致。
 > **绝对数以本条为准**，条目里的增量保留原样。
 

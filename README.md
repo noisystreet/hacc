@@ -67,6 +67,12 @@ PTX 产出 5 条 `wmma.*` 指令、`ptxas` 汇编通过；单 warp 的 `D = A×B
 （默认下 EDG 只把实例写成声明、没有函数体）；**模板 kernel（T2）仍未支持**。
 详见 [docs/s2-plan.md](docs/s2-plan.md)。
 
+**安装面与外部校验器**：`cmake --install` / `make install` 已支持（C36），装 `bin/{hacc,coolfe++,coolicc}` +
+`include/coolcc/` + `lib64/cmake/hacc/haccConfig.cmake`，默认前缀 `/usr/local/cool`。
+质量门里除 ptxas 兜底外，还接了 **ctxas** 的 PTX 语义校验（M1）—— 它只吃文本 PTX、
+不链 LLVM/EDG，所以在**没装 CUDA toolkit** 的机器上仍能拦住未知指令名 / 架构门槛 /
+未定义外部调用（那几条 ptxas 兜底此时只是 SKIP）。`make check` 应为 365/365。
+
 主机编译默认调用 `g++`；可用 `--host-cxx <path>`（或 `$HACC_HOST_CXX`）切到 `clang++`
 （已验证可编）。**前端**系统头探测仍固定取 GCC 的头：EDG 按 GCC 语义解析，clang 的
 resource-dir 内建头会让它成片报错，详见 [docs/TODO.md](docs/TODO.md) 的 B8。

@@ -3,7 +3,8 @@
 > 状态：**进行中**（2026-10 立项；**T1、T3、T4 已完成**；T2 未开工）。
 > 上游：[ADR 0004](adr/0004-cuda-cpp-subset-scope.md) §S2 进阶（可选）。
 > 相关：[已知缺陷 KI-4](known-issues.md)（递归深度限制）、[ADR 0007](adr/0007-module-granularity-per-tu.md)（设备符号不跨 TU）。
-> 实测环境：RTX 4060 Laptop / sm_89 / 驱动 595.58.03 / `make check` 231/231。
+> 实测环境：RTX 4060 Laptop / sm_89 / 驱动 595.58.03 / `make check` 231/231
+> —— **231 是 2026-10 立项时的注册数，不是现值**；当前值以 [TODO.md](TODO.md) 顶部为准。
 
 ## 1. 目标与范围
 
